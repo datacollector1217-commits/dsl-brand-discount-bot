@@ -1608,7 +1608,7 @@ def compose_html_body(brand_data, month_year, excel_path):
 
               <p style="margin:0 0 16px;font-size:14px;color:#475569;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Dear Team,</p>
               <p style="margin:0 0 32px;font-size:14px;color:#475569;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-                The automated discount report for the period of <strong>{{month_year}}</strong> has been successfully processed and finalized. The brand-wise summary totals are presented below:
+                The automated discount report for the period of <strong>{month_year}</strong> has been successfully processed and finalized. The brand-wise summary totals are presented below:
               </p>
 
               <!-- Attachment Badge -->
@@ -1616,7 +1616,7 @@ def compose_html_body(brand_data, month_year, excel_path):
                 <tr>
                   <td style="padding:14px 20px;">
                     <span style="display:block;font-size:10px;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Attached Report File</span>
-                    <span style="display:block;font-size:13px;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;color:#334155;font-weight:600;word-break:break-all;">{{filename}}</span>
+                    <span style="display:block;font-size:13px;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;color:#334155;font-weight:600;word-break:break-all;">{filename}</span>
                   </td>
                 </tr>
               </table>
@@ -1637,11 +1637,11 @@ def compose_html_body(brand_data, month_year, excel_path):
                         </tr>
                       </thead>
                       <tbody>
-{{rows_html}}
+{rows_html}
                         <!-- Grand Total Row -->
                         <tr style="background-color:#ffffff;">
                           <td class="grand-total-cell" style="padding:18px;font-size:13.5px;font-weight:700;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;border-top:2px solid #e2e8f0;text-align:left;">Grand Total</td>
-                          <td class="grand-total-cell" style="padding:18px;text-align:right;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;font-size:14.5px;font-weight:700;color:#0f172a;border-top:2px solid #e2e8f0;">LKR {{grand_total:,.2f}}</td>
+                          <td class="grand-total-cell" style="padding:18px;text-align:right;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;font-size:14.5px;font-weight:700;color:#0f172a;border-top:2px solid #e2e8f0;">LKR {grand_total:,.2f}</td>
                         </tr>
                       </tbody>
                     </table>
