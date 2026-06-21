@@ -1,0 +1,45 @@
+name: Run Ekway Brandwise Discount Report Pipeline
+
+on:
+  schedule:
+    # Run automatically at 08:00 UTC (13:30 IST) on the 1st day of every month
+    - cron: '0 8 1 * *'
+  workflow_dispatch:
+    # Allow manual execution from the Actions tab on GitHub
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run end-to-end report automation pipeline
+        env:
+          DSL_USER: ${{ secrets.DSL_USER }}
+          DSL_PASS: ${{ secrets.DSL_PASS }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          COORDINATOR_EMAIL: ${{ secrets.COORDINATOR_EMAIL }}
+          SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
+        run: |
+          python fully_automated_bot.py
+
+      - name: Upload finalized discount report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ekway-discount-reports
+          path: EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
+          if-no-files-found: error

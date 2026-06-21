@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Excel temporary / input / output files
+*Sales Details*.xlsx
+*Credit Notes*.xlsx
+EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
+Temp_Downloads/
+Sales_Raw_Data/
+Run Headmode on Browser/Temp_Downloads/
+Run Headmode on Browser/Sales_Raw_Data/
+
+# Environment files
+.env
+.env.local
+.env.production
+.env.development
+.env.staging
+
+# Logs
+*.log
+execution_log.txt

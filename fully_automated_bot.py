@@ -1,0 +1,1539 @@
+import os
+import copy
+import re
+import sys
+import time
+import glob
+import shutil
+import warnings
+import datetime
+from datetime import datetime as dt, timedelta
+import pandas as pd
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.worksheet.views import Selection
+from openpyxl.workbook.views import BookView
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from webdriver_manager.chrome import ChromeDriverManager
+
+# ================= CONFIGURATIONS =================
+
+LOGIN_URL = "https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login"
+DSL_USER = os.environ.get("DSL_USER")
+DSL_PASS = os.environ.get("DSL_PASS")
+
+if not DSL_USER or not DSL_PASS:
+    if not os.environ.get("GITHUB_ACTIONS"):
+        DSL_USER = DSL_USER or "ashenf@douglas.lk"
+        DSL_PASS = DSL_PASS or "dsl@123"
+    else:
+        raise ValueError("DSL credentials not set in environment variables (DSL_USER, DSL_PASS)")
+
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.simplefilter(action='ignore', category=FutureWarning)
+
+DEPARTMENTS = [
+    {"name": "Ekway", "tag": "EKWAY", "value": "Ekway"}
+]
+
+# Calculate start and end dates (support command line arguments for specific month/year)
+import sys
+today = dt.now()
+first_day_this_month = today.replace(day=1)
+last_day_prev_month = first_day_this_month - timedelta(days=1)
+first_day_prev_month = last_day_prev_month.replace(day=1)
+
+target_month = None
+target_year = None
+for i, arg in enumerate(sys.argv):
+    if arg in ["--month", "-m"] and i + 1 < len(sys.argv):
+        try:
+            target_month = int(sys.argv[i + 1])
+        except ValueError:
+            pass
+    elif arg in ["--year", "-y"] and i + 1 < len(sys.argv):
+        try:
+            target_year = int(sys.argv[i + 1])
+        except ValueError:
+            pass
+
+if target_month is not None:
+    year = target_year if target_year is not None else today.year
+    first_day_prev_month = dt(year, target_month, 1)
+    if target_month == 12:
+        first_day_next_month = dt(year + 1, 1, 1)
+    else:
+        first_day_next_month = dt(year, target_month + 1, 1)
+    last_day_prev_month = first_day_next_month - timedelta(days=1)
+
+START_DATE = first_day_prev_month.strftime("%d/%m/%y")
+END_DATE = last_day_prev_month.strftime("%d/%m/%y")
+
+# Resolve all paths relative to the script location (ideal for scheduled server runs)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "Temp_Downloads") 
+RAW_DATA_DIR = os.path.join(BASE_DIR, "Sales_Raw_Data") 
+ABS_DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
+
+# ================= HELPER FUNCTIONS =================
+
+def log(msg):
+    print(f"[{dt.now().strftime('%H:%M:%S')}] {msg}")
+
+def clean_folders():
+    for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
+        if os.path.exists(d): 
+            try:
+                shutil.rmtree(d)
+            except Exception as e:
+                log(f"Warning: Could not remove directory {d}: {e}")
+        os.makedirs(d, exist_ok=True)
+    log(" Folders Cleaned.")
+
+def count_completed_files():
+    if not os.path.exists(DOWNLOAD_DIR): return 0
+    files = glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
+    return len(files)
+
+def wait_for_apex_loading(driver, wait):
+    try:
+        try:
+            # Optimized: Reduced wait time to detect spinner
+            WebDriverWait(driver, 0.5).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".a-IRR-loading")))
+        except: pass
+        wait.until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".a-IRR-loading")))
+    except: pass
+
+def get_numeric_len(val):
+    if isinstance(val, int) and not isinstance(val, bool):
+        return len(str(val))
+    try:
+        val_float = float(val)
+        abs_val = abs(val_float)
+        if abs_val < 1.0:
+            val_str_len = 5 if val_float < 0 else 4
+        else:
+            int_len = len(str(int(abs_val)))
+            val_str_len = int_len + (int_len - 1) // 3 + 3
+            if val_float < 0:
+                val_str_len += 1
+        return val_str_len
+    except (ValueError, TypeError):
+        return len(str(val))
+
+def autofit_sheet_columns(sheet, start_row=1):
+    # Automatically skip first two rows for detailed sheets containing titles to prevent Column A stretching
+    if start_row == 1 and sheet.title in ["BI TVS", "3BS", "WABCO", "NON ARCH", "FULL GRN", "ADD DIS"]:
+        start_row = 3
+    cols_data = list(sheet.iter_cols(values_only=True))
+    if not cols_data:
+        return
+
+    for col_idx, col_cells in enumerate(cols_data, start=1):
+        col_letter = openpyxl.utils.get_column_letter(col_idx)
+
+        # Header floor: longest label in rows above start_row
+        # Column A: skip header rows so the report title never widens the Cus.code column
+        data_cells = col_cells[start_row - 1:]
+        if col_idx == 1:
+            header_max = 0
+            # Also exclude any REPORT title strings that leaked into data range
+            data_cells = [x for x in data_cells if not (isinstance(x, str) and "REPORT" in x)]
+        else:
+            header_cells = [x for x in col_cells[:start_row - 1] if x is not None]
+            header_max = max((get_numeric_len(x) for x in header_cells), default=0)
+
+        non_none = [x for x in data_cells if x is not None]
+
+        if not non_none:
+            sheet.column_dimensions[col_letter].width = max(header_max + 3, 10)
+            continue
+
+        # Separate real values from formula strings
+        real_vals    = [x for x in non_none if not (isinstance(x, str) and x.startswith("="))]
+        formula_vals = [x for x in non_none if     (isinstance(x, str) and x.startswith("="))]
+
+        # Measure real values
+        if real_vals:
+            all_numeric = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in real_vals)
+            if all_numeric:
+                data_max = max(get_numeric_len(min(real_vals)), get_numeric_len(max(real_vals)))
+            else:
+                data_max = max(10 if isinstance(x, (datetime.datetime, datetime.date)) else get_numeric_len(x) for x in real_vals)
+        else:
+            data_max = 0
+
+        # For formula cells, derive width from column I (inv amnt with VAT) — best available proxy for monetary cols
+        if formula_vals:
+            inv_col = cols_data[8] if len(cols_data) > 8 else []  # col 9 = INVOICE AMNT WITH VAT
+            inv_data = [x for x in inv_col[start_row - 1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            if inv_data:
+                formula_proxy = max(get_numeric_len(min(inv_data)), get_numeric_len(max(inv_data)))
+            else:
+                formula_proxy = 14  # fallback: wide enough for any monetary amount
+            data_max = max(data_max, formula_proxy)
+
+        max_len = max(header_max, data_max)
+        sheet.column_dimensions[col_letter].width = max(max_len + 3, 10)
+
+# ================= DOWN-LOADER =================
+
+def run_downloader(headless=True):
+    clean_folders()
+    
+    chrome_options = Options()
+    if headless:
+        chrome_options.add_argument("--headless=new")
+    chrome_options.add_argument("--start-maximized")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+    chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+
+    prefs = {"download.default_directory": ABS_DOWNLOAD_DIR, "download.prompt_for_download": False}
+    chrome_options.add_experimental_option("prefs", prefs)
+
+    driver = None
+    try:
+        log(f" Starting Downloader (Headless={headless})...")
+        service = Service(ChromeDriverManager().install())
+        driver = webdriver.Chrome(service=service, options=chrome_options)
+        driver.maximize_window()
+        
+        driver.execute_cdp_cmd("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": ABS_DOWNLOAD_DIR})
+        wait = WebDriverWait(driver, 120)
+
+        log(" Logging in...")
+        driver.get(LOGIN_URL)
+        
+        usr_field = wait.until(EC.visibility_of_element_located((By.ID, "P9999_USERNAME")))
+        driver.execute_script("arguments[0].value = arguments[1];", usr_field, DSL_USER)
+        
+        pwd_field = driver.find_element(By.ID, "P9999_PASSWORD")
+        driver.execute_script("arguments[0].value = arguments[1];", pwd_field, DSL_PASS)
+
+        try: 
+            btn = driver.find_element(By.CSS_SELECTOR, "button.t-Button--hot")
+            driver.execute_script("arguments[0].click();", btn)
+        except: 
+            driver.execute_script("apex.submit('LOGIN');")
+        log(" Logged in.")
+
+        log(" Navigating to Report...")
+        link = wait.until(EC.element_to_be_clickable((By.LINK_TEXT, "Invoice Wise Sales Details")))
+        driver.execute_script("arguments[0].click();", link)
+        wait_for_apex_loading(driver, wait)
+        
+        wait.until(EC.presence_of_element_located((By.ID, "P179_DEP")))
+
+        for dept in DEPARTMENTS:
+            dept_name = dept["name"]
+            log(f" Processing: {dept_name}")
+
+            try:
+                driver.execute_script(f"apex.item('P179_DEP').setValue('{dept['value']}', null, true);")
+                driver.execute_script(f"apex.item('P179_STDATE').setValue('{START_DATE}');")
+                driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
+                
+                try: 
+                    refresh_btn = driver.find_element(By.ID, "B33631851733075861")
+                    driver.execute_script("arguments[0].click();", refresh_btn)
+                except: 
+                    driver.execute_script("apex.submit('REFRESH');")
+                
+                wait_for_apex_loading(driver, wait)
+                log(" Data Loaded.")
+
+                initial_count = count_completed_files()
+                actions_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".a-IRR-button--actions")))
+                driver.execute_script("arguments[0].click();", actions_btn)
+
+                dialog_opened = False
+                for attempt in range(3):
+                    try:
+                        dl_menu = wait.until(EC.visibility_of_element_located((By.XPATH, "//button[contains(text(),'Download')]")))
+                        try: dl_menu.click()
+                        except: driver.execute_script("arguments[0].click();", dl_menu)
+                        
+                        try:
+                            WebDriverWait(driver, 5).until(EC.visibility_of_element_located((By.XPATH, "//div[contains(@class,'ui-dialog')]")))
+                            dialog_opened = True
+                            break
+                        except: pass 
+                    except: pass 
+                    
+                    try: driver.execute_script("arguments[0].click();", actions_btn)
+                    except: pass
+                    time.sleep(0.5)
+
+                if not dialog_opened:
+                    log(f" Dialog failed: {dept_name}")
+                    continue
+
+                try:
+                    excel_selectors = ["//input[@value='XLSX']", "//label[contains(text(),'Excel')]", "//span[contains(text(),'Excel')]"]
+                    for sel in excel_selectors:
+                        try:
+                            driver.execute_script("arguments[0].click();", driver.find_element(By.XPATH, sel))
+                            break
+                        except: continue
+                except: pass
+                
+                try:
+                    final_btn = driver.find_element(By.XPATH, "//div[contains(@class,'ui-dialog')]//button[contains(text(),'Download')]")
+                    driver.execute_script("arguments[0].click();", final_btn)
+                except:
+                    driver.execute_script("arguments[0].click();", driver.find_element(By.CSS_SELECTOR, "button.js-actionButton.a-Button.a-Button--hot"))
+
+                log(" Waiting for file...")
+                
+                file_found = False
+                for _ in range(300):
+                    if count_completed_files() > initial_count:
+                        time.sleep(1)
+                        try:
+                            xlsx_files = glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
+                            if xlsx_files:
+                                latest_file = max(xlsx_files, key=os.path.getctime)
+                                new_name = f"{dept['tag']}_Sales_Raw.xlsx"
+                                dest = os.path.join(RAW_DATA_DIR, new_name)
+                                if os.path.exists(dest): os.remove(dest)
+                                shutil.move(latest_file, dest)
+                                log(f" Downloaded & Moved: {new_name}")
+                                file_found = True
+                                break
+                        except Exception as move_err:
+                            log(f" Warning: Retrying move due to lock/access issue: {move_err}")
+                    time.sleep(1)
+                
+                if not file_found: log(f" Timeout: {dept_name}")
+
+            except Exception as e:
+                log(f" Error in {dept_name}: {e}")
+
+        # Go to home page to navigate to Credit Notes Report
+        log(" Navigating back to Home page...")
+        current_url = driver.current_url
+        if "f?p=" in current_url:
+            base_part, query_part = current_url.split("f?p=", 1)
+            query_subparts = query_part.split(":")
+            if len(query_subparts) > 1:
+                query_subparts[1] = "1"
+            new_query = ":".join(query_subparts)
+            home_url = base_part + "f?p=" + new_query
+            driver.get(home_url)
+        else:
+            base_url = current_url.split("?")[0]
+            session_part = "?" + current_url.split("?")[1] if "?" in current_url else ""
+            if base_url.endswith("/"):
+                base_url = base_url[:-1]
+            parent_url = "/".join(base_url.split("/")[:-1])
+            home_url = parent_url + "/home" + session_part
+            driver.get(home_url)
+        wait_for_apex_loading(driver, wait)
+        
+        log(" Navigating to Credit Notes Report...")
+        cn_link = wait.until(EC.element_to_be_clickable((By.PARTIAL_LINK_TEXT, "Credit Notes Detail Report - Dealer-Wise")))
+        driver.execute_script("arguments[0].click();", cn_link)
+        wait_for_apex_loading(driver, wait)
+        
+        wait.until(EC.presence_of_element_located((By.ID, "P432_DEP")))
+        
+        for dept in DEPARTMENTS:
+            dept_name = dept["name"]
+            log(f" Processing Credit Notes for: {dept_name}")
+
+            try:
+                driver.execute_script(f"apex.item('P432_DEP').setValue('{dept['value']}', null, true);")
+                driver.execute_script(f"apex.item('P432_STDATE').setValue('{START_DATE}');")
+                driver.execute_script(f"apex.item('P432_ENDATE').setValue('{END_DATE}');")
+                
+                try: 
+                    refresh_btn = driver.find_element(By.XPATH, "//button[contains(text(), 'Refresh')]")
+                    driver.execute_script("arguments[0].click();", refresh_btn)
+                except: 
+                    try:
+                        refresh_btn = driver.find_element(By.ID, "B110254407790833785")
+                        driver.execute_script("arguments[0].click();", refresh_btn)
+                    except:
+                        driver.execute_script("apex.submit('REFRESH');")
+                
+                wait_for_apex_loading(driver, wait)
+                log(" Credit Notes Data Loaded.")
+
+                initial_count = count_completed_files()
+                actions_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, ".a-IRR-button--actions")))
+                driver.execute_script("arguments[0].click();", actions_btn)
+
+                dialog_opened = False
+                for attempt in range(3):
+                    try:
+                        dl_menu = wait.until(EC.visibility_of_element_located((By.XPATH, "//button[contains(text(),'Download')]")))
+                        try: dl_menu.click()
+                        except: driver.execute_script("arguments[0].click();", dl_menu)
+                        
+                        try:
+                            WebDriverWait(driver, 5).until(EC.visibility_of_element_located((By.XPATH, "//div[contains(@class,'ui-dialog')]")))
+                            dialog_opened = True
+                            break
+                        except: pass 
+                    except: pass 
+                    
+                    try: driver.execute_script("arguments[0].click();", actions_btn)
+                    except: pass
+                    time.sleep(0.5)
+
+                if not dialog_opened:
+                    log(f" Dialog failed: {dept_name}")
+                    continue
+
+                try:
+                    excel_selectors = ["//input[@value='XLSX']", "//label[contains(text(),'Excel')]", "//span[contains(text(),'Excel')]"]
+                    for sel in excel_selectors:
+                        try:
+                            driver.execute_script("arguments[0].click();", driver.find_element(By.XPATH, sel))
+                            break
+                        except: continue
+                except: pass
+                
+                try:
+                    final_btn = driver.find_element(By.XPATH, "//div[contains(@class,'ui-dialog')]//button[contains(text(),'Download')]")
+                    driver.execute_script("arguments[0].click();", final_btn)
+                except:
+                    driver.execute_script("arguments[0].click();", driver.find_element(By.CSS_SELECTOR, "button.js-actionButton.a-Button.a-Button--hot"))
+
+                log(" Waiting for file...")
+                
+                file_found = False
+                for _ in range(300):
+                    if count_completed_files() > initial_count:
+                        time.sleep(1)
+                        try:
+                            xlsx_files = glob.glob(os.path.join(DOWNLOAD_DIR, "*.xlsx"))
+                            if xlsx_files:
+                                latest_file = max(xlsx_files, key=os.path.getctime)
+                                new_name = f"{dept['tag']}_Credit_Notes_Raw.xlsx"
+                                dest = os.path.join(RAW_DATA_DIR, new_name)
+                                if os.path.exists(dest): os.remove(dest)
+                                shutil.move(latest_file, dest)
+                                log(f" Downloaded & Moved: {new_name}")
+                                file_found = True
+                                break
+                        except Exception as move_err:
+                            log(f" Warning: Retrying move due to lock/access issue: {move_err}")
+                    time.sleep(1)
+                
+                if not file_found: log(f" Timeout: {dept_name}")
+
+            except Exception as e:
+                log(f" Error in {dept_name}: {e}")
+
+    except Exception as e: 
+        log(f"Critical Downloader Error: {e}")
+    finally:
+        if driver: driver.quit()
+
+# ================= LEVEL 1: SALES PROCESSING =================
+
+def run_sales_processing(input_file, output_file):
+    log(f"Loading Sales input '{input_file}'...")
+    try:
+        df = pd.read_excel(input_file, sheet_name="Ekway Sales Details")
+    except PermissionError:
+        log(f"Error: Permission denied when reading '{input_file}'. Close the file in Excel.")
+        return False
+    
+    log("Sorting sales data chronologically...")
+    df["Docdate_dt"] = pd.to_datetime(df["Docdate"], errors="coerce")
+    df = df.sort_values(by="Docdate_dt", ascending=True, kind="mergesort")
+    
+    valid_dates = df["Docdate_dt"].dropna()
+    if not valid_dates.empty:
+        first_date = valid_dates.iloc[0]
+        month_year_str = first_date.strftime("%B %Y").upper()
+        log(f"Dynamic report period: {month_year_str}")
+    else:
+        month_year_str = "MAY 2026"
+    
+    try:
+        wb = openpyxl.load_workbook(input_file)
+    except PermissionError:
+        log(f"Error: Permission denied when loading '{input_file}' with openpyxl.")
+        return False
+        
+    src_sheet = wb["Ekway Sales Details"]
+    
+    log("Caching source sheet rows in memory...")
+    src_rows = list(src_sheet.iter_rows())
+    
+    sheets_to_clean = ["COPY", "CN", "NON ARCH"]
+    brand_prefixes = ["BI TVS", "3BS", "WABCO", "DANA_SVL_CLUTCH"]
+    for prefix in brand_prefixes:
+        sheets_to_clean.append(f"{prefix} SALE")
+        sheets_to_clean.append(f"{prefix}")
+        
+    for sheet_name in sheets_to_clean:
+        if sheet_name in wb.sheetnames:
+            del wb[sheet_name]
+            
+    copy_sheet = wb.create_sheet("COPY")
+    cn_sheet = wb.create_sheet("CN")
+    
+    copy_sheet.views.sheetView[0].showGridLines = True
+    cn_sheet.views.sheetView[0].showGridLines = True
+            
+    default_font = Font(name="Aptos Narrow", size=11)
+    bold_font = Font(name="Aptos Narrow", size=11, bold=True)
+    title_font = Font(name="Aptos Narrow", size=12, bold=True, underline="single")
+    
+    yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+    brand_fill = PatternFill(start_color="C1F0C8", end_color="C1F0C8", fill_type="solid")
+    yellow_fill_column = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+            
+    def copy_row_fast(src_row_idx, dest_sheet):
+        src_row_cells = src_rows[src_row_idx - 1]
+        values = [c.value for c in src_row_cells]
+        dest_sheet.append(values)
+        dest_row_idx = dest_sheet.max_row
+        for col_idx, src_cell in enumerate(src_row_cells, start=1):
+            dest_cell = dest_sheet._cells[(dest_row_idx, col_idx)]
+            dest_cell.number_format = src_cell.number_format
+            dest_cell.font = default_font
+            if dest_sheet == copy_sheet and col_idx == 16:
+                dest_cell.fill = yellow_fill_column
+
+    def make_row_bold(sheet, row_idx):
+        for col_idx in range(1, sheet.max_column + 1):
+            if (row_idx, col_idx) in sheet._cells:
+                sheet._cells[(row_idx, col_idx)].font = bold_font
+
+    log("Filtering Credit Notes into 'CN' sheet...")
+    df_cn = df[df["Doctype"] == "CN"]
+    copy_row_fast(1, cn_sheet)
+    make_row_bold(cn_sheet, 1)
+    for df_idx in df_cn.index:
+        copy_row_fast(df_idx + 2, cn_sheet)
+        
+    log("Filtering Invoices into 'COPY' sheet blocks...")
+    df_in = df[df["Doctype"] != "CN"].copy()
+    kept_brands = ["BI TVS", "WABCO", "DANA", "SVL CLUTCH", "SVL"]
+    df_in_filtered = df_in[df_in["Brand"].isin(kept_brands)].copy()
+    
+    df_block1 = df_in_filtered[df_in_filtered["Brand"] == "BI TVS"]
+    df_block2 = df_in_filtered[df_in_filtered["Brand"].isin(["DANA", "SVL", "SVL CLUTCH"])].sort_values(
+        by=["Brand", "Docdate_dt"], ascending=[True, True], kind="mergesort"
+    )
+    df_block3 = df_in_filtered[df_in_filtered["Brand"] == "WABCO"]
+    
+    # Block 1
+    copy_row_fast(1, copy_sheet)
+    make_row_bold(copy_sheet, copy_sheet.max_row)
+    for df_idx in df_block1.index:
+        copy_row_fast(df_idx + 2, copy_sheet)
+        
+    # Block 2
+    copy_sheet.append([])
+    copy_sheet.cell(row=copy_sheet._current_row, column=16).fill = yellow_fill_column
+    copy_row_fast(1, copy_sheet)
+    make_row_bold(copy_sheet, copy_sheet.max_row)
+    for df_idx in df_block2.index:
+        copy_row_fast(df_idx + 2, copy_sheet)
+        
+    # Block 3
+    copy_sheet.append([])
+    copy_sheet.cell(row=copy_sheet._current_row, column=16).fill = yellow_fill_column
+    copy_row_fast(1, copy_sheet)
+    make_row_bold(copy_sheet, copy_sheet.max_row)
+    for df_idx in df_block3.index:
+        copy_row_fast(df_idx + 2, copy_sheet)
+        
+    non_arch_rows = []
+        
+    def process_brand_report(df_group, brand_name):
+        summary_sheet_name = f"{brand_name} SALE"
+        
+        # Summary
+        df_sum = df_group.groupby("Cus.code", as_index=False)["Lineamntwithvat"].sum().sort_values(by="Cus.code", ascending=True)
+        summary_sheet = wb.create_sheet(summary_sheet_name)
+        summary_sheet.views.sheetView[0].showGridLines = True
+        
+        summary_sheet.cell(row=3, column=1, value="Row Labels").font = bold_font
+        summary_sheet.cell(row=3, column=2, value="Sum of Lineamntwithvat").font = bold_font
+        format_with_vat = src_sheet.cell(row=2, column=24).number_format or "General"
+        
+        current_row = 4
+        for _, row in df_sum.iterrows():
+            c1 = summary_sheet.cell(row=current_row, column=1, value=row["Cus.code"])
+            c2 = summary_sheet.cell(row=current_row, column=2, value=row["Lineamntwithvat"])
+            c1.font = default_font
+            c2.font = default_font
+            c2.number_format = format_with_vat
+            current_row += 1
+            
+        c1 = summary_sheet.cell(row=current_row, column=1, value="Grand Total")
+        c2 = summary_sheet.cell(row=current_row, column=2, value=df_sum["Lineamntwithvat"].sum())
+        c1.font = bold_font
+        c2.font = bold_font
+        c2.number_format = format_with_vat
+        c1.fill = yellow_fill
+        c2.fill = yellow_fill
+        autofit_sheet_columns(summary_sheet)
+        
+        total_sale_lookup = df_sum.set_index("Cus.code")["Lineamntwithvat"].to_dict()
+        docnum_to_brand = {}
+        if brand_name == "3BS":
+            for _, row in df_group.iterrows():
+                docnum_to_brand[row["Docnum"]] = row["Brand"]
+
+        # Details
+        group_cols = ["Cus.code", "Cus.name", "Discount%", "Docnum", "Rep"]
+        agg_cols = ["Lineamntwithoutvat", "Line Vat Amnt", "Lineamntwithvat"]
+        df_details = df_group.groupby(group_cols, as_index=False)[agg_cols].sum()
+        
+        kept_data = []
+        excluded_cus_codes = ["ELCA10008", "ELCA11384", "ELCA11386", "ELCA11404"]
+        df_clean_rows = df_group[
+            (~df_group["Cus.code"].isin(excluded_cus_codes)) & 
+            (df_group["Rep"].astype(str).str.strip() != "E31")
+        ]
+        clean_total_sale_lookup = df_clean_rows.groupby("Cus.code")["Lineamntwithvat"].sum().to_dict()
+        
+        for _, row in df_details.iterrows():
+            cus_code = row["Cus.code"]
+            rep_code = row["Rep"]
+            total_sale = total_sale_lookup.get(cus_code, 0.0)
+            clean_total_sale = clean_total_sale_lookup.get(cus_code, 0.0)
+            
+            brand_val = docnum_to_brand.get(row["Docnum"], "") if brand_name == "3BS" else brand_name
+            is_excluded = False
+            excl_reason = ""
+            sort_key = ""
+            
+            # Exclusion 1: Discount already given (Discount% is not 5 or 7.5 but > 0)
+            if float(row["Discount%"]) > 0.0 and float(row["Discount%"]) not in [5.0, 7.5]:
+                is_excluded = True
+                excl_reason = "Already Discounted"
+                sort_key = "1"
+            elif cus_code in excluded_cus_codes or str(rep_code).strip() == "E31":
+                is_excluded = True
+                excl_reason = "Excluded Customer/Rep"
+                sort_key = "3"
+            elif clean_total_sale < 100000.0:
+                is_excluded = True
+                excl_reason = "Below Threshold"
+                sort_key = "2"
+                
+            invoice_amnt_with_vat = row["Lineamntwithvat"]
+            disc_pct = float(row["Discount%"])
+            if disc_pct in [5.0, 7.5]:
+                divisor = 100.0 - disc_pct
+                gross_amnt = invoice_amnt_with_vat / divisor * 100.0
+            else:
+                gross_amnt = invoice_amnt_with_vat
+            add_value = gross_amnt * 0.10
+            
+            row_dict = {
+                "Cus.code": cus_code,
+                "TOTAL SALE": total_sale,
+                "Cus.name": row["Cus.name"],
+                "Discount%": row["Discount%"],
+                "Docnum": row["Docnum"],
+                "Rep": rep_code,
+                "INVOICE AMNT W/O VAT": row["Lineamntwithoutvat"],
+                "VAT AMNT": row["Line Vat Amnt"],
+                "INVOICE AMNT WITH VAT": invoice_amnt_with_vat,
+                "GROSS AMNT": gross_amnt,
+                "ADD DIS": 0.10,
+                "ADD VALUE": add_value,
+                "Brand_Group": brand_name,
+                "BRAND": brand_val,
+                "Excl_Reason": excl_reason,
+                "Sort_Key": sort_key
+            }
+                
+            if is_excluded:
+                row_dict["GROSS AMNT"] = invoice_amnt_with_vat
+                row_dict["ADD DIS"] = 0.0
+                row_dict["ADD VALUE"] = 0.0
+                non_arch_rows.append(row_dict)
+            else:
+                kept_data.append(row_dict)
+                
+        brand_sheet = wb.create_sheet(brand_name)
+        brand_sheet.views.sheetView[0].showGridLines = True
+        
+        title_text = f"DANA | SVL | SVL CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})" if brand_name == "3BS" else f"{brand_name} - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
+        brand_sheet.cell(row=1, column=1, value=title_text).font = title_font
+        
+        accent1_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+        accent2_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+ 
+        headers = ["Cus.code", "TOTAL SALE", "Cus.name", "Docnum", "Discount%", "Rep", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD DIS", "ADD VALUE"]
+        if brand_name == "3BS":
+            headers.append("BRAND")
+            
+        brand_sheet.append([])
+        brand_sheet.append(headers)
+        
+        header_row_cells = brand_sheet[3]
+        for col_idx in range(1, len(headers) + 1):
+            c = header_row_cells[col_idx - 1]
+            c.font = bold_font
+            if col_idx == 11: c.fill = accent1_fill
+            elif col_idx == 12: c.fill = accent2_fill
+            elif col_idx == 13 and brand_name == "3BS": c.fill = brand_fill
+                
+        format_without_vat = src_sheet.cell(row=2, column=22).number_format or "General"
+        format_vat = src_sheet.cell(row=2, column=23).number_format or "General"
+        format_disc = src_sheet.cell(row=2, column=21).number_format or "General"
+        
+        df_kept = pd.DataFrame(kept_data)
+        if not df_kept.empty:
+            df_kept = df_kept.sort_values(by=["Cus.name", "Discount%"], ascending=[True, True])
+            for _, row in df_kept.iterrows():
+                vals = [row["Cus.code"], row["TOTAL SALE"], row["Cus.name"], row["Docnum"], row["Discount%"], row["Rep"], row["INVOICE AMNT W/O VAT"], row["VAT AMNT"], row["INVOICE AMNT WITH VAT"], row["GROSS AMNT"], row["ADD DIS"], row["ADD VALUE"]]
+                if brand_name == "3BS":
+                    vals.append(row["BRAND"])
+                    
+                brand_sheet.append(vals)
+                current_row = brand_sheet.max_row
+                
+                for col_idx in range(1, len(vals) + 1):
+                    c = brand_sheet._cells[(current_row, col_idx)]
+                    c.font = default_font
+                    if col_idx == 10:
+                        disc_pct = float(row["Discount%"])
+                        if disc_pct > 0.0 and disc_pct != 10.0:
+                            c.value = f"=I{current_row}/{100.0 - disc_pct:g}*100"
+                    elif col_idx == 12:
+                        c.value = f"=J{current_row}*K{current_row}"
+                        
+                    if col_idx in [2, 7, 8, 9, 10, 12]:
+                        c.number_format = format_with_vat if col_idx not in [7, 8] else (format_without_vat if col_idx == 7 else format_vat)
+                    elif col_idx == 5:
+                        c.number_format = format_disc
+                    elif col_idx == 11:
+                        c.number_format = "0%"
+                        
+                    if col_idx == 11: c.fill = accent1_fill
+                    elif col_idx == 12: c.fill = accent2_fill
+                    elif col_idx == 13 and brand_name == "3BS": c.fill = brand_fill
+            
+        num_cols = 13 if brand_name == "3BS" else 12
+        grand_total_vals = [None] * num_cols
+        grand_total_vals[0] = "Grand Total"
+        grand_total_vals[11] = df_kept["ADD VALUE"].sum() if not df_kept.empty else 0.0
+        
+        brand_sheet.append(grand_total_vals)
+        current_row = brand_sheet.max_row
+        for col_idx in range(1, num_cols + 1):
+            c = brand_sheet._cells[(current_row, col_idx)]
+            c.font = bold_font
+            c.fill = yellow_fill
+            if col_idx == 12:
+                c.number_format = format_with_vat
+                
+        autofit_sheet_columns(brand_sheet)
+
+    for df_block, prefix in [(df_block1, "BI TVS"), (df_block2, "3BS"), (df_block3, "WABCO")]:
+        process_brand_report(df_block, prefix)
+        
+    # NON ARCH
+    log("Generating sheet 'NON ARCH'...")
+    non_arch_sheet = wb.create_sheet("NON ARCH")
+    non_arch_sheet.views.sheetView[0].showGridLines = True
+    non_arch_sheet.cell(row=1, column=1, value=f"NON ARCHIVED ADDITIONAL DISCOUNT REPORT ({month_year_str})").font = title_font
+    
+    accent1_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    accent2_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+
+    headers = ["Cus.code", "TOTAL SALE", "Cus.name", "Docnum", "Discount%", "Rep", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD DIS", "ADD VALUE", "BRAND", "REASON"]
+    non_arch_sheet.append([])
+    non_arch_sheet.append(headers)
+    
+    header_row_cells = non_arch_sheet[3]
+    for col_idx, header in enumerate(headers, 1):
+        c = header_row_cells[col_idx - 1]
+        c.font = bold_font
+        if col_idx == 11: c.fill = accent1_fill
+        elif col_idx == 12: c.fill = accent2_fill
+        elif col_idx == 13: c.fill = brand_fill
+        
+    format_without_vat = src_sheet.cell(row=2, column=22).number_format or "General"
+    format_vat = src_sheet.cell(row=2, column=23).number_format or "General"
+    format_with_vat = src_sheet.cell(row=2, column=24).number_format or "General"
+    format_disc = src_sheet.cell(row=2, column=21).number_format or "General"
+    
+    df_non_arch = pd.DataFrame(non_arch_rows)
+    if not df_non_arch.empty:
+        df_non_arch = df_non_arch.sort_values(by=["Sort_Key", "Brand_Group", "Cus.name", "Discount%"], ascending=[True, True, True, True])
+        for _, row in df_non_arch.iterrows():
+            vals = [row["Cus.code"], row["TOTAL SALE"], row["Cus.name"], row["Docnum"], row["Discount%"], row["Rep"], row["INVOICE AMNT W/O VAT"], row["VAT AMNT"], row["INVOICE AMNT WITH VAT"], row["GROSS AMNT"], row["ADD DIS"], row["ADD VALUE"], row["BRAND"], row["Excl_Reason"]]
+            non_arch_sheet.append(vals)
+            current_row = non_arch_sheet.max_row
+            for col_idx in range(1, len(vals) + 1):
+                c = non_arch_sheet._cells[(current_row, col_idx)]
+                c.font = default_font
+                if col_idx in [2, 7, 8, 9, 10, 12]:
+                    c.number_format = format_with_vat if col_idx not in [7, 8] else (format_without_vat if col_idx == 7 else format_vat)
+                elif col_idx == 5:
+                    c.number_format = format_disc
+                elif col_idx == 11:
+                    c.number_format = "0%"
+                if col_idx == 11: c.fill = accent1_fill
+                elif col_idx == 12: c.fill = accent2_fill
+                elif col_idx == 13 and vals[12]: c.fill = brand_fill
+            
+    grand_total_vals = [None] * 14
+    grand_total_vals[0] = "Grand Total"
+    grand_total_vals[11] = df_non_arch["ADD VALUE"].sum() if not df_non_arch.empty else 0.0
+    non_arch_sheet.append(grand_total_vals)
+    current_row = non_arch_sheet.max_row
+    for col_idx in range(1, 15):
+        c = non_arch_sheet._cells[(current_row, col_idx)]
+        c.font = bold_font
+        c.fill = yellow_fill
+        if col_idx == 12:
+            c.number_format = format_with_vat
+    
+    autofit_sheet_columns(non_arch_sheet)
+
+    log("Auto-fitting column widths...")
+    autofit_sheet_columns(copy_sheet)
+    autofit_sheet_columns(cn_sheet)
+    autofit_sheet_columns(src_sheet)
+    
+    log("Hiding temporary processing worksheets...")
+    sheets_to_hide = ["Ekway Sales Details", "BI TVS SALE", "3BS SALE", "WABCO SALE", "COPY", "CN", "NON ARCH"]
+    for sheet_name in sheets_to_hide:
+        if sheet_name in wb.sheetnames:
+            wb[sheet_name].sheet_state = "hidden"
+            
+    log(f"Saving Sales processed workbook to '{output_file}'...")
+    try:
+        wb.save(output_file)
+    except PermissionError:
+        log(f"Error: Permission denied when saving '{output_file}'. Close the file in Excel.")
+        return False
+    
+    if os.name == 'nt' and input_file:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(input_file, 0x02)
+            log(f"Hidden base file: '{input_file}'")
+        except Exception as e:
+            log(f"Warning: Could not hide base file: {e}")
+            
+    return True
+
+# ================= LEVEL 2: CREDIT NOTES PROCESSING =================
+
+def run_credit_notes_processing(input_file, output_file):
+    log(f"Loading Credit Notes input '{input_file}'...")
+    try:
+        df = pd.read_excel(input_file, sheet_name="DSL Sales Return Details - Spar")
+    except PermissionError:
+        log(f"Error: Permission denied when reading '{input_file}'.")
+        return False
+    except Exception as e:
+        log(f"Error reading credit notes file: {e}")
+        return False
+
+    col_mapping = {col.strip().upper(): col for col in df.columns}
+    col_cus_ref = col_mapping.get("CUS. REF. NO.")
+    col_ref_inv = col_mapping.get("REFERENCE INVOICE")
+    col_line_amt = col_mapping.get("LINE AMT. WITH VAT.")
+    
+    if not col_cus_ref or not col_ref_inv or not col_line_amt:
+        log("Error: Key columns missing in Credit Notes Details.")
+        return False
+
+    log("Filtering and sorting ESR rows...")
+    df_esr = df[df[col_cus_ref].astype(str).str.strip().str.upper().str.startswith("ESR")].copy()
+    df_esr_sorted = df_esr.sort_values(by=col_cus_ref, ascending=True, kind="mergesort")
+    
+    try:
+        wb = openpyxl.load_workbook(input_file)
+    except PermissionError:
+        log(f"Error: Permission denied when loading '{input_file}' with openpyxl.")
+        return False
+    except Exception as e:
+        log(f"Error loading credit notes: {e}")
+        return False
+
+    ws = wb["DSL Sales Return Details - Spar"]
+    ws.views.sheetView[0].showGridLines = True
+
+    ref_cell = ws.cell(row=2, column=1)
+    ref_font_name = ref_cell.font.name if ref_cell and ref_cell.font and ref_cell.font.name else "Helvetica"
+    ref_font_size = ref_cell.font.size if ref_cell and ref_cell.font and ref_cell.font.size else 10.0
+    
+    default_font = Font(name=ref_font_name, size=ref_font_size)
+    bold_font = Font(name=ref_font_name, size=ref_font_size, bold=True)
+    
+    esr_excel_rows = [idx + 2 for idx in df_esr_sorted.index]
+    
+    ws_rows = list(ws.iter_rows())
+    saved_rows_data = []
+    max_cols = ws.max_column
+    for r in esr_excel_rows:
+        row_data = []
+        src_row_cells = ws_rows[r - 1]
+        for c in range(1, max_cols + 1):
+            cell = src_row_cells[c - 1]
+            row_data.append({"value": cell.value, "number_format": cell.number_format})
+        saved_rows_data.append(row_data)
+        
+    for i, row_data in enumerate(saved_rows_data, start=2):
+        row_cells = ws[i]
+        for col_idx, cell_info in enumerate(row_data, start=1):
+            cell = row_cells[col_idx - 1]
+            cell.value = cell_info["value"]
+            cell.number_format = cell_info["number_format"]
+            cell.font = default_font
+            
+    extra_rows_start = len(saved_rows_data) + 2
+    if ws.max_row >= extra_rows_start:
+        ws.delete_rows(extra_rows_start, ws.max_row - extra_rows_start + 1)
+        
+    table_name = "dsl_sales_return_details_spar"
+    if table_name in ws.tables:
+        table = ws.tables[table_name]
+        new_range = f"A1:N{len(saved_rows_data) + 1}"
+        table.ref = new_range
+        if table.autoFilter:
+            table.autoFilter.ref = new_range
+        log(f"Resized Table: '{table_name}' to '{new_range}'")
+    else:
+        log(f"Warning: Table '{table_name}' not found.")
+
+    log("Generating Pivot summary sheet 'Sheet1'...")
+    if "Sheet1" in wb.sheetnames:
+        del wb["Sheet1"]
+    sheet1 = wb.create_sheet("Sheet1")
+    sheet1.views.sheetView[0].showGridLines = True
+    
+    df_pivot = df_esr_sorted.dropna(subset=[col_ref_inv])
+    df_pivot = df_pivot.groupby(col_ref_inv, as_index=False)[col_line_amt].sum().sort_values(by=col_ref_inv, ascending=True)
+    
+    sheet1.append([])
+    sheet1.append([])
+    sheet1.append(["Row Labels", "Sum of LINE AMT. WITH VAT."])
+    
+    header_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    header_border = Border(top=Side(style='thin', color='D3D3D3'), bottom=Side(style='medium', color='000000'))
+    
+    header_row_cells = sheet1[3]
+    header_row_cells[0].font = bold_font
+    header_row_cells[1].font = bold_font
+    header_row_cells[0].fill = header_fill
+    header_row_cells[1].fill = header_fill
+    header_row_cells[0].border = header_border
+    header_row_cells[1].border = header_border
+    
+    comma_format = '#,##0.00'
+    
+    for _, row in df_pivot.iterrows():
+        ref_val = row[col_ref_inv]
+        if isinstance(ref_val, float) and ref_val.is_integer():
+            ref_val = int(ref_val)
+        sum_val = row[col_line_amt]
+        
+        sheet1.append([ref_val, sum_val])
+        current_row = sheet1.max_row
+        sheet1._cells[(current_row, 1)].font = default_font
+        sheet1._cells[(current_row, 2)].font = default_font
+        sheet1._cells[(current_row, 2)].number_format = comma_format
+        
+    grand_total_val = df_pivot[col_line_amt].sum()
+    sheet1.append(["Grand Total", grand_total_val])
+    current_row = sheet1.max_row
+    sheet1._cells[(current_row, 1)].font = bold_font
+    sheet1._cells[(current_row, 2)].font = bold_font
+    sheet1._cells[(current_row, 2)].number_format = comma_format
+    
+    yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+    sheet1._cells[(current_row, 1)].fill = yellow_fill
+    sheet1._cells[(current_row, 2)].fill = yellow_fill
+    
+    grand_total_border = Border()
+    sheet1._cells[(current_row, 1)].border = grand_total_border
+    sheet1._cells[(current_row, 2)].border = grand_total_border
+    
+    autofit_sheet_columns(ws, start_row=1)
+    autofit_sheet_columns(sheet1, start_row=3)
+    
+    log("Setting active cell selection to I10...")
+    wb.active = ws
+    view = ws.views.sheetView[0]
+    if view.selection:
+        for sel in view.selection:
+            sel.activeCell = 'I10'
+            sel.sqref = 'I10'
+    else:
+        view.selection = [Selection(activeCell='I10', sqref='I10')]
+
+    log(f"Saving Credit Notes processed workbook to '{output_file}'...")
+    try:
+        wb.save(output_file)
+    except PermissionError:
+        log(f"Error: Permission denied when saving '{output_file}'.")
+        return False
+    except Exception as e:
+        log(f"Error saving credit notes: {e}")
+        return False
+        
+    if os.name == 'nt' and input_file:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(input_file, 0x02)
+            log(f"Hidden base file: '{input_file}'")
+        except Exception as e:
+            log(f"Warning: Could not hide base file: {e}")
+            
+    return True
+
+# ================= LEVEL 2: RETURNS COMBINATION =================
+
+def run_returns_processing(credit_note_file, sales_file):
+    log("Applying Credit Note Returns to Sales...")
+    if not os.path.exists(credit_note_file):
+        log(f"Error: Credit notes processed file '{credit_note_file}' not found.")
+        return False
+    if not os.path.exists(sales_file):
+        log(f"Error: Sales processed file '{sales_file}' not found.")
+        return False
+
+    log("Loading Credit Notes return value summary...")
+    try:
+        df_cn = pd.read_excel(credit_note_file, sheet_name="Sheet1", skiprows=2)
+    except Exception as e:
+        log(f"Error reading credit notes pivot: {e}")
+        return False
+
+    df_cn = df_cn[df_cn[df_cn.columns[0]] != "Grand Total"].copy()
+    df_cn.columns = ['ref_inv', 'value']
+    df_cn['ref_inv'] = pd.to_numeric(df_cn['ref_inv'], errors='coerce')
+    df_cn['value'] = pd.to_numeric(df_cn['value'], errors='coerce').abs()
+    df_cn = df_cn.dropna(subset=['ref_inv'])
+    
+    cn_lookup = df_cn.set_index('ref_inv')['value'].to_dict()
+    log(f"Loaded {len(cn_lookup)} credit note invoice return values.")
+
+    log("Loading Sales processed workbook...")
+    try:
+        wb = openpyxl.load_workbook(sales_file)
+    except PermissionError:
+        log(f"Permission denied on '{sales_file}'. Close the file in Excel.")
+        return False
+    except Exception as e:
+        log(f"Error loading Sales workbook: {e}")
+        return False
+
+    ref_font_name = "Helvetica"
+    ref_font_size = 10.0
+    for s_name in ["BI TVS", "3BS", "WABCO"]:
+        if s_name in wb.sheetnames:
+            ws_ref = wb[s_name]
+            ref_cell = ws_ref.cell(row=4, column=1)
+            if ref_cell and ref_cell.font and ref_cell.font.name:
+                ref_font_name = ref_cell.font.name
+                ref_font_size = ref_cell.font.size
+                break
+
+    default_font = Font(name=ref_font_name, size=ref_font_size)
+    bold_font = Font(name=ref_font_name, size=ref_font_size, bold=True)
+    red_font = Font(name=ref_font_name, size=ref_font_size, color="FF0000")
+    green_bold_font = Font(name=ref_font_name, size=ref_font_size, bold=True, color="008000")
+    brand_fill = PatternFill(start_color="C1F0C8", end_color="C1F0C8", fill_type="solid")
+    accent1_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    accent2_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+    yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+    grand_total_border = Border()
+    header_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    header_border = Border(top=Side(style='thin', color='D3D3D3'), bottom=Side(style='medium', color='000000'))
+
+    full_grn_rows = []
+
+    for sheet_name in ["BI TVS", "3BS", "WABCO"]:
+        if sheet_name not in wb.sheetnames:
+            log(f"Warning: Sheet '{sheet_name}' not found. Skipping.")
+            continue
+
+        log(f"Processing sheet '{sheet_name}'...")
+        ws = wb[sheet_name]
+        ws.views.sheetView[0].showGridLines = True
+
+        headers = {}
+        for col_idx in range(1, ws.max_column + 1):
+            val = ws.cell(row=3, column=col_idx).value
+            if val is not None:
+                headers[val.strip()] = col_idx
+
+        col_docnum = headers.get("Docnum")
+        col_gross = headers.get("GROSS AMNT")
+        col_add_dis = headers.get("ADD DIS")
+        col_add_value = headers.get("ADD VALUE")
+        col_brand = headers.get("BRAND")
+
+        if not col_docnum or not col_gross:
+            log(f"Warning: Key columns missing in sheet '{sheet_name}'. Skipping.")
+            continue
+
+        ws_rows = list(ws.iter_rows())
+        grand_total_row_idx = None
+        for r_idx, row in enumerate(ws_rows):
+            if row[0].value == "Grand Total":
+                grand_total_row_idx = r_idx + 1
+                break
+
+        end_data_row = grand_total_row_idx - 1 if grand_total_row_idx else len(ws_rows)
+        kept_rows_data = []
+
+        col_discount = headers.get("Discount%")
+        col_inv_vat = headers.get("INVOICE AMNT WITH VAT")
+
+        for r in range(4, end_data_row + 1):
+            row_cells = ws_rows[r - 1]
+            docnum_val = row_cells[col_docnum - 1].value
+            gross_val = row_cells[col_gross - 1].value
+
+            docnum_key = None
+            if docnum_val is not None:
+                try:
+                    docnum_key = int(float(docnum_val))
+                except (ValueError, TypeError):
+                    docnum_key = docnum_val
+
+            cn_val = cn_lookup.get(docnum_key, None)
+            row_dict = {}
+            for h_name, h_col in headers.items():
+                row_dict[h_name] = row_cells[h_col - 1].value
+
+            if "BRAND" not in row_dict:
+                row_dict["BRAND"] = sheet_name
+
+            if cn_val is not None:
+                cn_val = abs(cn_val)
+                
+                # Base returns deduction on INVOICE AMNT WITH VAT directly per request
+                try:
+                    vat_val = float(row_cells[col_inv_vat - 1].value) if col_inv_vat and row_cells[col_inv_vat - 1].value is not None else 0.0
+                except (ValueError, TypeError):
+                    vat_val = 0.0
+
+                diff = vat_val - cn_val
+                if diff > 0:
+                    row_dict["GROSS AMNT"] = diff
+                    row_dict["IS_RETURN"] = True
+                    kept_rows_data.append(row_dict)
+                else:
+                    remaining_cn = cn_val - vat_val
+                    row_dict["GROSS AMNT"] = remaining_cn
+                    row_dict["ORIG_GROSS"] = vat_val
+                    row_dict["ORIG_CN_VAL"] = cn_val
+                    row_dict["IS_RETURN"] = True
+                    full_grn_rows.append(row_dict)
+            else:
+                row_dict["IS_RETURN"] = False
+                kept_rows_data.append(row_dict)
+
+        if ws.max_row >= 4:
+            ws.delete_rows(4, ws.max_row - 4 + 1)
+
+        for row_dict in kept_rows_data:
+            is_return = row_dict.get("IS_RETURN", False)
+            row_font = red_font if is_return else default_font
+
+            vals = [None] * len(headers)
+            for h_name, h_col in headers.items():
+                vals[h_col - 1] = row_dict[h_name]
+
+            # Reconstruct the formula for GROSS AMNT of non-return rows using the new current_row index
+            current_row = ws.max_row + 1
+            if not is_return:
+                orig_gross_val = row_dict.get("GROSS AMNT")
+                if isinstance(orig_gross_val, str) and orig_gross_val.startswith("="):
+                    disc_val = float(row_dict.get("Discount%")) if col_discount and row_dict.get("Discount%") is not None else 0.0
+                    if disc_val in [5.0, 7.5]:
+                        divisor_str = f"{100.0 - disc_val:g}"
+                        vals[col_gross - 1] = f"=I{current_row}/{divisor_str}*100"
+                    else:
+                        vals[col_gross - 1] = f"=I{current_row}"
+
+            ws.append(vals)
+            current_row = ws.max_row
+
+            for h_name, h_col in headers.items():
+                cell = ws._cells[(current_row, h_col)]
+                cell.font = row_font
+
+            if is_return and col_gross:
+                ws._cells[(current_row, col_gross)].font = green_bold_font
+
+            col_gross_letter = openpyxl.utils.get_column_letter(col_gross)
+            col_dis_letter = openpyxl.utils.get_column_letter(col_add_dis)
+            c_add_val = ws._cells[(current_row, col_add_value)]
+            c_add_val.value = f"={col_gross_letter}{current_row}*{col_dis_letter}{current_row}"
+            c_add_val.font = row_font
+
+            ws._cells[(current_row, col_gross)].number_format = '#,##0.00'
+            c_add_val.number_format = '#,##0.00'
+            if col_add_dis:
+                ws._cells[(current_row, col_add_dis)].number_format = '0%'
+            for c_idx in [2, 7, 8, 9]:
+                if c_idx <= len(headers):
+                    ws._cells[(current_row, c_idx)].number_format = '#,##0.00'
+            
+            if col_add_dis:
+                ws._cells[(current_row, col_add_dis)].fill = accent1_fill
+            if col_add_value:
+                ws._cells[(current_row, col_add_value)].fill = accent2_fill
+            if col_brand and sheet_name == "3BS":
+                ws._cells[(current_row, col_brand)].fill = brand_fill
+
+        total_cols = len(headers)
+        grand_total_vals = [None] * total_cols
+        grand_total_vals[0] = "Grand Total"
+        
+        ws.append(grand_total_vals)
+        current_row = ws.max_row
+        for c_idx in range(1, total_cols + 1):
+            cell = ws._cells[(current_row, c_idx)]
+            cell.font = bold_font
+            cell.fill = yellow_fill
+            cell.border = grand_total_border
+
+        sum_cols = [col_add_value]
+        for c_idx in sum_cols:
+            if c_idx <= total_cols:
+                col_letter = openpyxl.utils.get_column_letter(c_idx)
+                cell = ws._cells[(current_row, c_idx)]
+                cell.value = f"=SUM({col_letter}4:{col_letter}{current_row-1})"
+                cell.number_format = '#,##0.00'
+
+        autofit_sheet_columns(ws, start_row=3)
+
+    # FULL GRN
+    log(f"Generating sheet 'FULL GRN' with {len(full_grn_rows)} fully returned rows...")
+    if "FULL GRN" in wb.sheetnames:
+        del wb["FULL GRN"]
+    ws_grn = wb.create_sheet("FULL GRN")
+    ws_grn.views.sheetView[0].showGridLines = True
+
+    title_font = Font(name=ref_font_name, size=12, bold=True, underline="single")
+    ws_grn.cell(row=1, column=1, value="FULL RETURNED INVOICES REPORT (FULL GRN)").font = title_font
+
+    grn_headers = ["Cus.code", "TOTAL SALE", "Cus.name", "Docnum", "Discount%", "Rep", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD DIS", "ADD VALUE", "BRAND"]
+    ws_grn.append([])
+    ws_grn.append(grn_headers)
+    
+    header_row_cells = ws_grn[3]
+    for col_idx, header in enumerate(grn_headers, 1):
+        cell = header_row_cells[col_idx - 1]
+        cell.font = bold_font
+        cell.border = header_border
+        if header == "ADD DIS":
+            cell.fill = accent1_fill
+        elif header == "ADD VALUE":
+            cell.fill = accent2_fill
+        elif header == "BRAND":
+            cell.fill = brand_fill
+        else:
+            cell.fill = header_fill
+
+    for row_dict in full_grn_rows:
+        vals = []
+        for h_name in grn_headers:
+            vals.append(row_dict.get(h_name, None))
+        ws_grn.append(vals)
+        current_row = ws_grn.max_row
+        
+        for col_idx in range(1, len(grn_headers) + 1):
+            cell = ws_grn._cells[(current_row, col_idx)]
+            cell.font = default_font
+            h_name = grn_headers[col_idx - 1]
+            if h_name == "ADD VALUE":
+                cell.value = f"=J{current_row}*K{current_row}"
+
+            if h_name in ["TOTAL SALE", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD VALUE"]:
+                cell.number_format = '#,##0.00'
+            elif h_name in ["Discount%", "ADD DIS"]:
+                cell.number_format = '0%'
+
+            if h_name == "ADD DIS":
+                cell.fill = accent1_fill
+            elif h_name == "ADD VALUE":
+                cell.fill = accent2_fill
+            elif h_name == "BRAND":
+                cell.fill = brand_fill
+
+    total_cols = len(grn_headers)
+    grand_total_vals = [None] * total_cols
+    grand_total_vals[0] = "Grand Total"
+    ws_grn.append(grand_total_vals)
+    current_row = ws_grn.max_row
+    for c_idx in range(1, total_cols + 1):
+        cell = ws_grn._cells[(current_row, c_idx)]
+        cell.font = bold_font
+        cell.fill = yellow_fill
+        cell.border = grand_total_border
+
+    sum_indices = [12]
+    for c_idx in sum_indices:
+        col_letter = openpyxl.utils.get_column_letter(c_idx)
+        cell = ws_grn._cells[(current_row, c_idx)]
+        if current_row > 4:
+            cell.value = f"=SUM({col_letter}4:{col_letter}{current_row-1})"
+        else:
+            cell.value = 0.0
+        cell.number_format = '#,##0.00'
+
+    autofit_sheet_columns(ws_grn, start_row=3)
+
+    # Combined Report
+    log("Creating combined 'ADD DIS' sheet...")
+    brand_sheets = ["BI TVS", "3BS", "WABCO"]
+    if "ADD DIS" in wb.sheetnames:
+        del wb["ADD DIS"]
+    
+    try:
+        bi_tvs_sale_idx = wb.sheetnames.index("BI TVS SALE")
+        target_idx = bi_tvs_sale_idx + 1
+    except ValueError:
+        target_idx = 4
+        
+    ws_combined = wb.create_sheet("ADD DIS", index=target_idx)
+    ws_combined.views.sheetView[0].showGridLines = True
+    ws_combined.sheet_properties.tabColor = "FF0000"
+    
+    def adjust_formula(formula, offset):
+        if not isinstance(formula, str) or not formula.startswith("="):
+            return formula
+        def shift_match(match):
+            val = int(match.group(0))
+            if 1 <= val <= 10000:
+                return str(val + offset)
+            return match.group(0)
+        return re.sub(r"(?<=[A-Z])\d+", shift_match, formula)
+
+    target_row = 1
+    for sheet_name in brand_sheets:
+        if sheet_name not in wb.sheetnames: continue
+        ws_src = wb[sheet_name]
+        source_max_row = ws_src.max_row
+        source_max_col = ws_src.max_column
+        offset = (target_row + 3) - 4
+        
+        for r in range(1, source_max_row + 1):
+            for c in range(1, source_max_col + 1):
+                src_cell = ws_src.cell(row=r, column=c)
+                tgt_cell = ws_combined.cell(row=target_row, column=c)
+                
+                val = src_cell.value
+                if isinstance(val, str) and val.startswith("="):
+                    tgt_cell.value = adjust_formula(val, offset)
+                else:
+                    tgt_cell.value = val
+                
+                if src_cell.font: tgt_cell.font = copy.copy(src_cell.font)
+                if src_cell.fill: tgt_cell.fill = copy.copy(src_cell.fill)
+                if src_cell.border: tgt_cell.border = copy.copy(src_cell.border)
+                if src_cell.alignment: tgt_cell.alignment = copy.copy(src_cell.alignment)
+                if src_cell.number_format: tgt_cell.number_format = src_cell.number_format
+            
+            if r in ws_src.row_dimensions:
+                h = ws_src.row_dimensions[r].height
+                if h is not None:
+                    ws_combined.row_dimensions[target_row].height = h
+            target_row += 1
+            
+        if sheet_name != "WABCO":
+            for _ in range(3):
+                target_row += 1
+                
+    autofit_sheet_columns(ws_combined, start_row=3)
+    
+    sheets_to_hide = ["Ekway Sales Details", "COPY", "CN", "BI TVS SALE", "BI TVS", "3BS SALE", "3BS", "WABCO SALE", "WABCO", "NON ARCH", "FULL GRN"]
+    for s in sheets_to_hide:
+        if s in wb.sheetnames:
+            wb[s].sheet_state = "hidden"
+            
+    ws_combined.sheet_state = "visible"
+    
+    wb.active = target_idx
+    wb.views = [BookView(activeTab=target_idx)]
+
+    user_filename = None
+    log(f"Saving updated Sales workbook to '{sales_file}'...")
+    try:
+        wb.save(sales_file)
+        
+        # User-friendly copy
+        title_val = ws_combined.cell(row=1, column=1).value or ""
+        match = re.search(r"\(([^)]+)\)", title_val)
+        if match:
+            month_year = match.group(1).strip()
+            user_filename = os.path.join(BASE_DIR, f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year}.xlsx")
+            if os.path.exists(user_filename):
+                if os.name == 'nt':
+                    try:
+                        import ctypes
+                        ctypes.windll.kernel32.SetFileAttributesW(user_filename, 0x80)
+                    except: pass
+                try:
+                    os.remove(user_filename)
+                except: pass
+            shutil.copy(sales_file, user_filename)
+            log(f"Created user-friendly copy: '{user_filename}'")
+            
+    except PermissionError:
+        log(f"Error: Permission denied when saving '{sales_file}'. Close Excel and run again.")
+        return None
+    except Exception as e:
+        log(f"Error saving Sales workbook: {e}")
+        return None
+
+    return user_filename
+
+# ================= WORKSPACE CLEANUP =================
+
+def run_workspace_cleanup():
+    log("Cleaning temporary folders and raw files...")
+    # Remove raw downloads
+    for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
+        if os.path.exists(d):
+            try:
+                shutil.rmtree(d)
+            except Exception as e:
+                log(f"Warning: Could not remove directory {d}: {e}")
+                
+    # Remove base copy files in root
+    for filename in ["Ekway Sales Details.xlsx", "Ekway Credit Notes Details.xlsx"]:
+        filepath = os.path.join(BASE_DIR, filename)
+        if os.path.exists(filepath):
+            if os.name == 'nt':
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(filepath, 0x80)
+                except: pass
+            try:
+                os.remove(filepath)
+                log(f"Cleaned temporary raw file: {filename}")
+            except Exception as e:
+                log(f"Warning: Could not remove temporary raw file {filepath}: {e}")
+
+# ================= MAIN EXECUTION PIPELINE =================
+
+def main():
+    start_time = time.time()
+    log("=== STARTING FULLY AUTOMATED REPORT PIPELINE ===")
+    
+    # Check if we should run headless (default: True, override via argument)
+    headless = True
+    if len(sys.argv) > 1:
+        arg = sys.argv[1].lower()
+        if arg in ["--headful", "--visible", "visible", "headful"]:
+            headless = False
+            
+    try:
+        # Step 1: Headless Downloader
+        run_downloader(headless=headless)
+        
+        # Step 2: Copy raw files to script folder
+        log("Preparing raw files for processing...")
+        sales_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Sales_Raw.xlsx")
+        cn_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Credit_Notes_Raw.xlsx")
+        
+        target_sales_path = os.path.join(BASE_DIR, "Ekway Sales Details.xlsx")
+        target_cn_path = os.path.join(BASE_DIR, "Ekway Credit Notes Details.xlsx")
+
+        if os.path.exists(target_sales_path):
+            if os.name == 'nt':
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(target_sales_path, 0x80)
+                except: pass
+            os.remove(target_sales_path)
+            
+        if os.path.exists(target_cn_path):
+            if os.name == 'nt':
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetFileAttributesW(target_cn_path, 0x80)
+                except: pass
+            os.remove(target_cn_path)
+
+        if os.path.exists(sales_raw_path):
+            shutil.copy(sales_raw_path, target_sales_path)
+            log("Copied Sales Raw file to root.")
+        else:
+            log("Error: Sales Raw file not found! Pipeline aborted.")
+            return
+
+        if os.path.exists(cn_raw_path):
+            shutil.copy(cn_raw_path, target_cn_path)
+            log("Copied Credit Notes Raw file to root.")
+        else:
+            log("Error: Credit Notes Raw file not found! Pipeline aborted.")
+            return
+
+        # Step 3: Sales Processing (Level 1)
+        sales_processed_path = os.path.join(BASE_DIR, "Ekway Sales Details Processed.xlsx")
+        success = run_sales_processing(target_sales_path, sales_processed_path)
+        if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
+            log("Error: Sales processing failed! Sales report was not generated. Pipeline aborted.")
+            return
+
+        # Step 4: Credit Notes Processing (Level 2 Part 1)
+        cn_processed_path = os.path.join(BASE_DIR, "Ekway Credit Notes Details Processed.xlsx")
+        success = run_credit_notes_processing(target_cn_path, cn_processed_path)
+        if not success or not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
+            log("Error: Credit Notes processing failed! Credit report was not generated. Pipeline aborted.")
+            return
+
+        # Step 5: Returns application (Level 2 Part 2)
+        if not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
+            log("Error: Sales report must be generated before making the final report! Pipeline aborted.")
+            return
+        if not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
+            log("Error: Credit report must be generated before making the final report! Pipeline aborted.")
+            return
+
+        user_filename = run_returns_processing(cn_processed_path, sales_processed_path)
+        if not user_filename or not os.path.exists(user_filename) or os.path.getsize(user_filename) == 0:
+            log("Error: Returns application failed! Final report was not generated. Pipeline aborted.")
+            return
+
+        # Step 6: Cleanup raw temporary files
+        run_workspace_cleanup()
+        
+        # Step 7: Send report email
+        try:
+            if user_filename and os.path.exists(user_filename) and os.path.getsize(user_filename) > 0:
+                log(f"Dispatching report email for: {user_filename}...")
+                sys.path.append(os.path.join(BASE_DIR, "Email Combination"))
+                from send_report_email import send_email_report
+                send_email_report(user_filename)
+            else:
+                log("Error: Final report was not generated or is empty. Email will not be sent.")
+        except Exception as email_err:
+            log(f"Warning: Email pipeline failed: {email_err}")
+            
+        log("=== PIPELINE COMPLETION SUCCESSFUL ===")
+        
+    except Exception as e:
+        log(f"Critical execution error: {e}")
+    finally:
+        end_time = time.time()
+        elapsed = end_time - start_time
+        log(f"Total Execution Time: {elapsed:.2f} seconds ({elapsed/60:.2f} minutes)")
+
+if __name__ == "__main__":
+    main()
