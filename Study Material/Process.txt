@@ -1,8 +1,0 @@
-me report eka hadean structure eka mekai..
-#. Mulinma Me excel file eka Normal Range ekata convert karanna then Table order eke contents normal format ekata harawaganna one
-01. Main Report eke copy eka tawa sheet ekakata copy karagannawa, sheet eka rename wenna one COPY kiyala.
-02. Ita passe COPY sheet eke idan tamai wada karannna tiyenne.
-03. Mulinma karanne one COPY sheet eken, Doc TYpe eka CN raws tika cut karala wena aluth sheet ekakata move karanna one, EH sheet eka rename karanna, CN kiyala.
-04. ita passe COPY sheet eke Brands Column eka sort karanna A-Z order ekata, ita passe eken me Brands tika witarak filter karala other Brands tiyena Raws delete karanna one. Keep karana Brands me tika, BI TVS, WABCO, DANA, SVL CLUTCH, SVL (DANA, SVL, SVL CLUTCH Brands raws eka lagata ganna), Brandwise sort karata passe Table eke Header Raw eka each Brand eke first raw ekata udin insert wenna one. me wage Table Headers - BI TVS sales details, Table Headers - DANA:SVL:SVL CLUTCH Sales Details, Table Headers - WABCO sales details. Excel file eke balanna Tiyena hide sheets ehema scan karala.
-
-05. ita passe header raw ekath adala Each Brand Cell range eka select karaganna one, ex: Select Table Headers with BI TVS Sales data until to BI TVS LAst Cell., then eka Pivort Table ekakata daganna one, me process eka tamai Brand Discount hadaddi follow karana order eka, Pivort table ekata ganne Cus Code, Line Amount with VAt coloumns.
