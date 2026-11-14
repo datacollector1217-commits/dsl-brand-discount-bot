@@ -1,11 +1,13 @@
 name: Run Ekway Brandwise Discount Report Pipeline
 
 on:
-  schedule:
-    # Run automatically at 08:00 UTC (13:30 IST) on the 1st day of every month
-    - cron: '0 8 1 * *'
+  # Triggered at ~07:58 AM IST on the 1st of each month via Apps Script (or manually from Actions tab).
+  # Duplicate GitHub cron schedule removed so only one ~08:00 AM IST email is sent per month.
   workflow_dispatch:
-    # Allow manual execution from the Actions tab on GitHub
+
+concurrency:
+  group: ekway-brand-discount-pipeline
+  cancel-in-progress: false
 
 jobs:
   run-pipeline:

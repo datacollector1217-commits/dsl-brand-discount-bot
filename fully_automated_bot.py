@@ -1792,13 +1792,30 @@ def compose_html_body(brand_data, month_year, excel_path):
     return html
 
 
+def _get_email_recipients():
+    """Return unique recipient email addresses preserving order."""
+    seen = set()
+    recipients = []
+    for raw in (COORDINATOR_EMAIL, SALES_MANAGER_EMAIL):
+        if not raw:
+            continue
+        for addr in re.split(r"[,;]+", raw):
+            addr = addr.strip()
+            key = addr.lower()
+            if addr and key not in seen:
+                seen.add(key)
+                recipients.append(addr)
+    return recipients
+
+
 def send_via_outlook(excel_path, brand_data, month_year):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL")
+    recipients = _get_email_recipients()
     import win32com.client
     print(f"[{sys.argv[0]}] Connecting to Outlook Application COM interface...")
     outlook = win32com.client.Dispatch("Outlook.Application")
     mail = outlook.CreateItem(0)
-    mail.To = f"{COORDINATOR_EMAIL}; {SALES_MANAGER_EMAIL}"
+    mail.To = "; ".join(recipients)
     mail.Subject = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     mail.HTMLBody = compose_html_body(brand_data, month_year, excel_path)
     if os.path.exists(COMPANY_LOGO_PATH):
@@ -1817,11 +1834,12 @@ def send_via_outlook(excel_path, brand_data, month_year):
 
 def send_via_smtp(excel_path, brand_data, month_year):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
+    recipients = _get_email_recipients()
     print(f"[{sys.argv[0]}] Connecting to SMTP Server: {SMTP_SERVER}:{SMTP_PORT}...")
     msg = MIMEMultipart("related")
     msg["Subject"] = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     msg["From"]    = SMTP_USER
-    msg["To"]      = f"{COORDINATOR_EMAIL}, {SALES_MANAGER_EMAIL}"
+    msg["To"]      = ", ".join(recipients)
 
     msg_alt = MIMEMultipart("alternative")
     msg.attach(msg_alt)
@@ -1844,7 +1862,7 @@ def send_via_smtp(excel_path, brand_data, month_year):
     server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
     server.starttls()
     server.login(SMTP_USER, SMTP_PASSWORD)
-    server.sendmail(SMTP_USER, [COORDINATOR_EMAIL, SALES_MANAGER_EMAIL], msg.as_string())
+    server.sendmail(SMTP_USER, recipients, msg.as_string())
     server.quit()
     print("SUCCESS: Email sent via SMTP.")
 
