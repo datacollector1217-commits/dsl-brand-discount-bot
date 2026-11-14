@@ -28,6 +28,7 @@ jobs:
 
       - name: Run end-to-end report automation pipeline
         env:
+          LOGIN_URL: ${{ secrets.LOGIN_URL }}
           DSL_USER: ${{ secrets.DSL_USER }}
           DSL_PASS: ${{ secrets.DSL_PASS }}
           SMTP_USER: ${{ secrets.SMTP_USER }}

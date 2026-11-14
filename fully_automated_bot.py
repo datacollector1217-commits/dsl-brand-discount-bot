@@ -5,6 +5,7 @@ import sys
 import time
 import glob
 import shutil
+import struct
 import warnings
 import datetime
 from datetime import datetime as dt, timedelta
@@ -12,6 +13,7 @@ import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
+from email.mime.image import MIMEImage
 from email import encoders
 import pandas as pd
 import openpyxl
@@ -29,16 +31,37 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 # ================= CONFIGURATIONS =================
 
-LOGIN_URL = "https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_env_file(env_path):
+    """Load key=value pairs from a local .env file without overwriting OS env vars."""
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as env_file:
+        for raw_line in env_file:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def _require_env_vars(*names):
+    """Raise a clear error if any required environment variable is unset or empty."""
+    missing = [name for name in names if not globals().get(name)]
+    if missing:
+        raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
+
+
+_load_env_file(os.path.join(BASE_DIR, ".env"))
+
+LOGIN_URL = os.environ.get("LOGIN_URL")
 DSL_USER = os.environ.get("DSL_USER")
 DSL_PASS = os.environ.get("DSL_PASS")
-
-if not DSL_USER or not DSL_PASS:
-    if not os.environ.get("GITHUB_ACTIONS"):
-        DSL_USER = DSL_USER or "ashenf@douglas.lk"
-        DSL_PASS = DSL_PASS or "dsl@123"
-    else:
-        raise ValueError("DSL credentials not set in environment variables (DSL_USER, DSL_PASS)")
 
 # --- EMAIL CONFIGURATIONS ---
 COORDINATOR_EMAIL = os.environ.get("COORDINATOR_EMAIL")
@@ -51,15 +74,6 @@ except ValueError:
     SMTP_PORT = 587
 SMTP_USER = os.environ.get("SMTP_USER")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
-
-if not COORDINATOR_EMAIL or not SALES_MANAGER_EMAIL or (EMAIL_METHOD.lower() == "smtp" and (not SMTP_USER or not SMTP_PASSWORD)):
-    if not os.environ.get("GITHUB_ACTIONS"):
-        COORDINATOR_EMAIL = COORDINATOR_EMAIL or "ashenf@douglas.lk"
-        SALES_MANAGER_EMAIL = SALES_MANAGER_EMAIL or "ashenf@douglas.lk"
-        SMTP_USER = SMTP_USER or "reportsautoparts@gmail.com"
-        SMTP_PASSWORD = SMTP_PASSWORD or "xvxg egco djom vdgp"
-    else:
-        raise ValueError("Email credentials not set in environment variables (COORDINATOR_EMAIL, SALES_MANAGER_EMAIL, SMTP_USER, SMTP_PASSWORD)")
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -102,10 +116,10 @@ START_DATE = first_day_prev_month.strftime("%d/%m/%y")
 END_DATE = last_day_prev_month.strftime("%d/%m/%y")
 
 # Resolve all paths relative to the script location (ideal for scheduled server runs)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "Temp_Downloads") 
 RAW_DATA_DIR = os.path.join(BASE_DIR, "Sales_Raw_Data") 
 ABS_DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
+COMPANY_LOGO_PATH = os.path.join(BASE_DIR, "ekway_logo.png")
 
 # ================= HELPER FUNCTIONS =================
 
@@ -211,6 +225,7 @@ def autofit_sheet_columns(sheet, start_row=1):
 # ================= DOWN-LOADER =================
 
 def run_downloader(headless=True):
+    _require_env_vars("LOGIN_URL", "DSL_USER", "DSL_PASS")
     clean_folders()
     
     chrome_options = Options()
@@ -547,15 +562,22 @@ def run_sales_processing(input_file, output_file):
         copy_row_fast(df_idx + 2, cn_sheet)
         
     log("Filtering Invoices into 'COPY' sheet blocks...")
-    df_in = df[df["Doctype"] != "CN"].copy()
+    doctypes = df["Doctype"].astype(str).str.strip()
+    df_in = df[doctypes == "IN"].copy()
     kept_brands = ["BI TVS", "WABCO", "DANA", "SVL CLUTCH", "SVL"]
     df_in_filtered = df_in[df_in["Brand"].isin(kept_brands)].copy()
+    # Include both IN and CN rows when computing net ("pure") brand sales totals
+    df_all_filtered = df[doctypes.isin(["IN", "CN"]) & df["Brand"].isin(kept_brands)].copy()
     
     df_block1 = df_in_filtered[df_in_filtered["Brand"] == "BI TVS"]
     df_block2 = df_in_filtered[df_in_filtered["Brand"].isin(["DANA", "SVL", "SVL CLUTCH"])].sort_values(
         by=["Brand", "Docdate_dt"], ascending=[True, True], kind="mergesort"
     )
     df_block3 = df_in_filtered[df_in_filtered["Brand"] == "WABCO"]
+
+    df_sales_block1 = df_all_filtered[df_all_filtered["Brand"] == "BI TVS"]
+    df_sales_block2 = df_all_filtered[df_all_filtered["Brand"].isin(["DANA", "SVL", "SVL CLUTCH"])]
+    df_sales_block3 = df_all_filtered[df_all_filtered["Brand"] == "WABCO"]
     
     # Block 1
     copy_row_fast(1, copy_sheet)
@@ -581,11 +603,11 @@ def run_sales_processing(input_file, output_file):
         
     non_arch_rows = []
         
-    def process_brand_report(df_group, brand_name):
+    def process_brand_report(df_group, df_sales_group, brand_name):
         summary_sheet_name = f"{brand_name} SALE"
         
-        # Summary
-        df_sum = df_group.groupby("Cus.code", as_index=False)["Lineamntwithvat"].sum().sort_values(by="Cus.code", ascending=True)
+        # Summary (net IN + CN pure sales per customer)
+        df_sum = df_sales_group.groupby("Cus.code", as_index=False)["Lineamntwithvat"].sum().sort_values(by="Cus.code", ascending=True)
         summary_sheet = wb.create_sheet(summary_sheet_name)
         summary_sheet.views.sheetView[0].showGridLines = True
         
@@ -624,9 +646,9 @@ def run_sales_processing(input_file, output_file):
         
         kept_data = []
         excluded_cus_codes = ["ELCA10008", "ELCA11384", "ELCA11386", "ELCA11404"]
-        df_clean_rows = df_group[
-            (~df_group["Cus.code"].isin(excluded_cus_codes)) & 
-            (df_group["Rep"].astype(str).str.strip() != "E31")
+        df_clean_rows = df_sales_group[
+            (~df_sales_group["Cus.code"].isin(excluded_cus_codes)) & 
+            (df_sales_group["Rep"].astype(str).str.strip() != "E31")
         ]
         clean_total_sale_lookup = df_clean_rows.groupby("Cus.code")["Lineamntwithvat"].sum().to_dict()
         
@@ -767,8 +789,12 @@ def run_sales_processing(input_file, output_file):
                 
         autofit_sheet_columns(brand_sheet)
 
-    for df_block, prefix in [(df_block1, "BI TVS"), (df_block2, "3BS"), (df_block3, "WABCO")]:
-        process_brand_report(df_block, prefix)
+    for df_block, df_sales_block, prefix in [
+        (df_block1, df_sales_block1, "BI TVS"),
+        (df_block2, df_sales_block2, "3BS"),
+        (df_block3, df_sales_block3, "WABCO"),
+    ]:
+        process_brand_report(df_block, df_sales_block, prefix)
         
     # NON ARCH
     log("Generating sheet 'NON ARCH'...")
@@ -1531,150 +1557,243 @@ def aggregate_brand_deductions(excel_path):
     return brand_data
 
 
+def _get_logo_width(logo_path, target_height=68, default_width=110):
+    """Calculate scaled logo width preserving aspect ratio for target_height."""
+    if not os.path.exists(logo_path):
+        return default_width
+    try:
+        from PIL import Image
+        with Image.open(logo_path) as img:
+            orig_w, orig_h = img.size
+            if orig_h > 0:
+                return int((target_height / orig_h) * orig_w)
+    except Exception:
+        try:
+            with open(logo_path, "rb") as f:
+                header = f.read(24)
+            if header[:8] == b"\x89PNG\r\n\x1a\n":
+                orig_w, orig_h = struct.unpack(">II", header[16:24])
+                if orig_h > 0:
+                    return int((target_height / orig_h) * orig_w)
+        except Exception:
+            pass
+    return default_width
+
+
 def compose_html_body(brand_data, month_year, excel_path):
+    """Generate light/dark safe, mobile-friendly HTML email with Ekway logo and green theme."""
     grand_total = sum(brand_data.values())
-    filename    = os.path.basename(excel_path)
+    logo_width  = _get_logo_width(COMPANY_LOGO_PATH)
+    has_logo    = os.path.exists(COMPANY_LOGO_PATH)
 
-    # Build alternating table rows
-    table_rows = []
-    for idx, (brand, val) in enumerate(brand_data.items()):
+    CSS = """
+        <style>
+            *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+            body{font-family:'DM Sans','Segoe UI',sans-serif;background:#f1f5f9;padding:24px 12px;color:#334155;}
+            .email-wrapper{max-width:760px;margin:0 auto;background:#f1f5f9;}
+            .card{background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 4px rgba(0,0,0,.05);}
+            .header{background:#fff;padding:24px 28px 18px;border-bottom:1px solid #f1f5f9;}
+            .header-eyebrow{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#008D4D;margin-bottom:6px;}
+            .header h1{font-size:21px;font-weight:700;color:#0f172a;margin-bottom:10px;letter-spacing:-.3px;line-height:1.25;}
+            .badge-date{display:inline-block;padding:4px 11px;border-radius:4px;font-size:12px;font-weight:600;color:#334155;background-color:#f8fafc;border:1px solid #e2e8f0;margin-top:2px;}
+            .logo-img{display:block;max-width:100%;height:auto;border:1px solid #e2e8f0;margin:0 auto;border-radius:8px;}
+            .accent-bar{height:3px;width:100%;background-color:#008D4D;font-size:0;line-height:0;}
+            .content{padding:22px 28px;}
+            .greeting-box{width:100%;background-color:#f8fafc;border-collapse:separate;border-spacing:0;border:1px solid #e2e8f0;border-left:3px solid #008D4D;border-radius:0 6px 6px 0;margin-bottom:20px;}
+            .greeting-td{padding:14px 16px;text-align:left;vertical-align:top;}
+            .greeting-text-name{font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;}
+            .greeting-text-msg{font-size:13px;color:#475569;line-height:1.5;word-wrap:break-word;overflow-wrap:break-word;}
+            .section-label{margin-bottom:12px;}
+            .section-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#008D4D;vertical-align:middle;margin-right:8px;}
+            .section-title{font-size:12px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:.5px;vertical-align:middle;}
+            .table-wrap{border-radius:6px;overflow:hidden;border:1px solid #e2e8f0;}
+            table.summary-table{width:100%;border-collapse:collapse;font-size:13px;}
+            table.summary-table thead tr{background-color:#008D4D;}
+            table.summary-table th{background-color:#008D4D;padding:11px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#ffffff;border-bottom:none;text-align:left;}
+            table.summary-table tr.row-odd td{background-color:#ffffff;}
+            table.summary-table tr.row-even td{background-color:#f8fafc;}
+            table.summary-table td{padding:12px 12px;color:#334155;border-bottom:1px solid #f1f5f9;vertical-align:middle;font-size:13px;}
+            .sn-cell{color:#94a3b8;white-space:nowrap;font-variant-numeric:tabular-nums;}
+            .name-cell{font-weight:600;color:#1e293b;}
+            .amount-cell{text-align:right;font-weight:600;color:#0f172a;white-space:nowrap;font-variant-numeric:tabular-nums;}
+            .grand-total-row td{background-color:#ecfdf5 !important;border-top:2px solid #008D4D !important;border-bottom:none !important;padding:13px 12px;font-weight:700;}
+            .grand-total-label{color:#0f172a;text-transform:uppercase;letter-spacing:.5px;font-size:12.5px;}
+            .grand-total-amount{text-align:right;color:#008D4D;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+            .bottom-strip{padding:14px 28px;background-color:#fff;text-align:center;font-size:11px;color:#64748b;border-top:1px solid #f1f5f9;line-height:1.5;}
+            .bottom-credit{color:#334155;font-weight:700;}
+            .bottom-credit span{color:#008D4D;}
+
+            /* Outlook Dark Mode ([data-ogsb] / [data-ogsc]) Overrides */
+            [data-ogsb] .email-wrapper, [data-ogsc] .email-wrapper { background-color: #000000 !important; }
+            [data-ogsb] .card, [data-ogsc] .card { background-color: #121212 !important; border-color: #262626 !important; }
+            [data-ogsb] .header, [data-ogsc] .header { background-color: #121212 !important; border-bottom-color: #262626 !important; }
+            [data-ogsc] .header h1 { color: #ffffff !important; }
+            [data-ogsc] .header-eyebrow { color: #34d399 !important; }
+            [data-ogsb] .badge-date, [data-ogsc] .badge-date, .badge-date[data-ogsb], .badge-date[data-ogsc] { background-color: #1a1a1a !important; color: #f3f4f6 !important; border-color: #2e2e2e !important; }
+            [data-ogsb] .logo-img, .logo-img[data-ogsb] { border-color: #262626 !important; }
+            [data-ogsb] .greeting-box, [data-ogsc] .greeting-box, .greeting-box[data-ogsb] { background-color: #161616 !important; border-color: #262626 !important; border-left: 3px solid #008D4D !important; }
+            [data-ogsc] .greeting-text-name { color: #ffffff !important; }
+            [data-ogsc] .greeting-text-msg { color: #d1d5db !important; }
+            [data-ogsc] .section-title { color: #ffffff !important; }
+            [data-ogsb] .table-wrap, [data-ogsc] .table-wrap { border-color: #262626 !important; }
+            [data-ogsb] table.summary-table thead tr, [data-ogsb] table.summary-table th, table.summary-table th[data-ogsb] { background-color: #046c43 !important; color: #ffffff !important; border-bottom: none !important; }
+            [data-ogsb] table.summary-table tr.row-odd td, [data-ogsc] table.summary-table tr.row-odd td, tr.row-odd td[data-ogsb] { background-color: #121212 !important; border-bottom-color: #242424 !important; }
+            [data-ogsb] table.summary-table tr.row-even td, [data-ogsc] table.summary-table tr.row-even td, tr.row-even td[data-ogsb] { background-color: #181818 !important; border-bottom-color: #242424 !important; }
+            [data-ogsc] .name-cell, [data-ogsc] .amount-cell { color: #ffffff !important; }
+            [data-ogsc] .sn-cell { color: #9ca3af !important; }
+            [data-ogsb] .grand-total-row td, [data-ogsc] .grand-total-row td, .grand-total-row td[data-ogsb] { background-color: #092216 !important; border-top: 2px solid #008D4D !important; border-bottom: none !important; }
+            [data-ogsc] .grand-total-label { color: #ffffff !important; }
+            [data-ogsc] .grand-total-amount { color: #34d399 !important; }
+            [data-ogsb] .bottom-strip, [data-ogsc] .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top-color: #262626 !important; }
+            [data-ogsc] .bottom-credit { color: #e5e7eb !important; }
+            [data-ogsc] .bottom-credit span { color: #34d399 !important; }
+
+            /* Standard Dark Mode Adjustments */
+            @media (prefers-color-scheme: dark) {
+                body { background-color: #000000 !important; color: #ffffff !important; }
+                .email-wrapper { background-color: #000000 !important; }
+                .card { background-color: #121212 !important; border: 1px solid #262626 !important; }
+                .header { background-color: #121212 !important; border-bottom: 1px solid #262626 !important; }
+                .header h1 { color: #ffffff !important; }
+                .header-eyebrow { color: #34d399 !important; }
+                .badge-date { background-color: #1a1a1a !important; color: #f3f4f6 !important; border: 1px solid #2e2e2e !important; }
+                .logo-img { border: 1px solid #262626 !important; }
+                .greeting-box { background-color: #161616 !important; border: 1px solid #262626 !important; border-left: 3px solid #008D4D !important; }
+                .greeting-text-name { color: #ffffff !important; }
+                .greeting-text-msg { color: #d1d5db !important; }
+                .section-title { color: #ffffff !important; }
+                .table-wrap { border: 1px solid #262626 !important; }
+                table.summary-table thead tr, table.summary-table th { background-color: #046c43 !important; color: #ffffff !important; border-bottom: none !important; }
+                table.summary-table tr.row-odd td { background-color: #121212 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
+                table.summary-table tr.row-even td { background-color: #181818 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
+                .name-cell, .amount-cell { color: #ffffff !important; }
+                .sn-cell { color: #9ca3af !important; }
+                .grand-total-row td { background-color: #092216 !important; border-top: 2px solid #008D4D !important; border-bottom: none !important; }
+                .grand-total-label { color: #ffffff !important; }
+                .grand-total-amount { color: #34d399 !important; }
+                .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top: 1px solid #262626 !important; }
+                .bottom-credit { color: #e5e7eb !important; }
+                .bottom-credit span { color: #34d399 !important; }
+            }
+
+            /* Mobile Responsive Styles */
+            @media only screen and (max-width: 600px) {
+                body { padding: 8px 6px !important; }
+                .email-wrapper { width: 100% !important; max-width: 100% !important; }
+                .card { border-radius: 6px !important; }
+                .header { padding: 18px 16px 14px !important; }
+                .header h1 { font-size: 17px !important; }
+                .logo-img { width: 60px !important; height: auto !important; }
+                .content { padding: 16px 14px !important; }
+                .greeting-box { margin-bottom: 18px !important; }
+                .greeting-td { padding: 12px 14px !important; }
+                table.summary-table th, table.summary-table td { padding: 10px 8px !important; font-size: 11.5px !important; }
+                .grand-total-row td { padding: 11px 8px !important; }
+                .grand-total-label { font-size: 11.5px !important; }
+                .grand-total-amount { font-size: 12.5px !important; }
+                .bottom-strip { padding: 12px 14px !important; }
+            }
+        </style>"""
+
+    rows_html = ""
+    for idx, (brand, val) in enumerate(brand_data.items(), start=1):
         display_brand = "DANA | SVL | SVL CLUTCH" if brand == "3BS" else brand
-        bg = "#f5f7ff" if idx % 2 == 1 else "#ffffff"
-        table_rows.append(f"""
-              <tr style="background-color:{bg};">
-                <td class="data-cell" style="padding:14px 18px;border-bottom:1px solid #e2e8f0;font-size:13.5px;color:#334155;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;text-align:left;">{display_brand}</td>
-                <td class="data-cell" style="padding:14px 18px;text-align:right;border-bottom:1px solid #e2e8f0;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;font-size:13.5px;color:#0f172a;font-weight:600;">LKR {val:,.2f}</td>
-              </tr>""")
+        row_class = "row-even" if idx % 2 == 0 else "row-odd"
+        rows_html += f"""
+                    <tr class="{row_class}">
+                        <td class="sn-cell">{idx:02d}</td>
+                        <td class="name-cell">{display_brand}</td>
+                        <td class="amount-cell">{val:,.2f}</td>
+                    </tr>"""
 
-    rows_html = "\n".join(table_rows)
+    logo_td_html = ""
+    if has_logo:
+        logo_td_html = f"""
+                <td style="vertical-align: middle; text-align: right; width: {logo_width + 8}px;">
+                    <img src="cid:logo_img" alt="Ekway Logo" class="logo-img" width="{logo_width}" style="display:block; max-width:100%; height:auto; margin:0 auto; border-radius:8px;">
+                </td>"""
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1.0">
-  <title>Ekway Brandwise Discount Report — {month_year}</title>
-  <style>
-    @media only screen and (max-width: 480px) {{
-      .outer-table {{
-        padding: 20px 10px !important;
-      }}
-      .card-container {{
-        border-radius: 12px !important;
-      }}
-      .content-block {{
-        padding: 28px 16px !important;
-      }}
-      .table-card-cell {{
-        padding: 16px 10px !important;
-      }}
-      .header-cell {{
-        padding: 10px 12px !important;
-        font-size: 10px !important;
-      }}
-      .data-cell {{
-        padding: 12px 12px !important;
-        font-size: 12.5px !important;
-      }}
-      .grand-total-cell {{
-        padding: 14px 12px !important;
-        font-size: 13px !important;
-      }}
-    }}
-  </style>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <meta name="supported-color-schemes" content="light dark">
+    <title>EKWAY BRANDWISE DISCOUNT REPORT &mdash; {month_year}</title>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    {CSS}
 </head>
-<body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-
-  <!-- Outer wrapper -->
-  <table role="presentation" class="outer-table" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f8fafc;padding:60px 20px;min-height:100vh;">
-    <tr>
-      <td align="center">
-        <!-- Card Container -->
-        <table role="presentation" class="card-container" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 10px 25px -5px rgba(0,0,0,0.02), 0 8px 10px -6px rgba(0,0,0,0.02);overflow:hidden;">
-          
-          <!-- Content Block -->
-          <tr>
-            <td class="content-block" style="padding:45px 40px 35px 40px;">
-              
-              <!-- Header Section -->
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:32px;">
-                <tr>
-                  <td>
-                    <p style="margin:0 0 6px;font-size:10px;letter-spacing:0.12em;color:#94a3b8;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;text-transform:uppercase;font-weight:600;">Auto Parts Division</p>
-                    <h2 style="margin:0;font-size:22px;font-weight:700;color:#0f172a;letter-spacing:-0.02em;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Ekway Brandwise Discount Report</h2>
-                  </td>
-                </tr>
-              </table>
-
-              <p style="margin:0 0 16px;font-size:14px;color:#475569;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Dear Team,</p>
-              <p style="margin:0 0 32px;font-size:14px;color:#475569;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-                The automated discount report for the period of <strong>{month_year}</strong> has been successfully processed and finalized. The brand-wise summary totals are presented below:
-              </p>
-
-              <!-- Attachment Badge -->
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:32px;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;">
-                <tr>
-                  <td style="padding:14px 20px;">
-                    <span style="display:block;font-size:10px;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:4px;">Attached Report File</span>
-                    <span style="display:block;font-size:13px;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;color:#334155;font-weight:600;word-break:break-all;">{filename}</span>
-                  </td>
-                </tr>
-              </table>
-
-              <!-- Table Card Container -->
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:32px;background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;border-collapse:separate;overflow:hidden;">
-                <tr>
-                  <td class="table-card-cell" style="padding:24px 20px;">
-                    <!-- Section Subtitle -->
-                    <p style="margin:0 0 16px;font-size:9.5px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;">Brand Breakdown Summary</p>
-
-                    <!-- Table Container -->
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
-                      <thead>
-                        <tr style="background-color:#eef2ff;border-bottom:2px solid #c7d2fe;">
-                          <th class="header-cell" style="text-align:left;padding:14px 18px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#4f46e5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Brand</th>
-                          <th class="header-cell" style="text-align:right;padding:14px 18px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:#4f46e5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Total Discount Value</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-{rows_html}
-                        <!-- Grand Total Row -->
-                        <tr style="background-color:#ffffff;">
-                          <td class="grand-total-cell" style="padding:18px;font-size:13.5px;font-weight:700;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;border-top:2px solid #e2e8f0;text-align:left;">Grand Total</td>
-                          <td class="grand-total-cell" style="padding:18px;text-align:right;font-family:Consolas,'SF Mono','Liberation Mono',Menlo,monospace;font-size:14.5px;font-weight:700;color:#0f172a;border-top:2px solid #e2e8f0;">LKR {grand_total:,.2f}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </td>
-                </tr>
-              </table>
-
-            </td>
-          </tr>
-
-          <!-- Footer Block -->
-          <tr>
-            <td style="background-color:#f8fafc;border-top:1px solid #e2e8f0;padding:24px 40px;border-bottom-left-radius:16px;border-bottom-right-radius:16px;text-align:center;">
-              <p style="margin:0 0 8px;font-size:11px;color:#64748b;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-                This is an automated email. Please do not reply directly to this message.
-              </p>
-              <p style="margin:0;font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:0.08em;color:#4f46e5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-                Developed by ASHEN
-              </p>
-            </td>
-          </tr>
-
+<body style="margin: 0; padding: 0;">
+<!--[if mso | IE]>
+<table align="center" border="0" cellpadding="0" cellspacing="0" width="760" style="width:760px;">
+  <tr>
+    <td style="line-height:0px;font-size:0px;mso-line-height-rule:exactly;">
+<![endif]-->
+<div class="email-wrapper" style="max-width: 760px; margin: 0 auto;">
+<div class="card">
+    <div class="header">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+                <td style="vertical-align: middle; padding-right: 12px;">
+                    <div class="header-eyebrow">Auto Parts Division</div>
+                    <h1>EKWAY BRANDWISE DISCOUNT REPORT</h1>
+                    <span class="badge-date">
+                        &#128197; {month_year}
+                    </span>
+                </td>{logo_td_html}
+            </tr>
         </table>
-      </td>
-    </tr>
-  </table>
+    </div>
+    <div class="accent-bar">&nbsp;</div>
+    <div class="content">
+        <table class="greeting-box" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+                <td class="greeting-td">
+                    <div class="greeting-text-name">Dear Team,</div>
+                    <div class="greeting-text-msg">Please find below the brand-wise summary for <strong>{month_year}</strong>. Workbook attached.</div>
+                </td>
+            </tr>
+        </table>
 
+        <p class="section-label"><span class="section-dot"></span><span class="section-title">BRANDWISE SUMMARY</span></p>
+
+        <div class="table-wrap">
+            <table class="summary-table" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <thead>
+                    <tr>
+                        <th width="9%" style="width:9%;">#</th>
+                        <th width="51%" style="width:51%;">Brand</th>
+                        <th width="40%" style="width:40%; text-align:right;">Discount Value</th>
+                    </tr>
+                </thead>
+                <tbody>{rows_html}
+                    <tr class="grand-total-row">
+                        <td colspan="2" class="grand-total-label">GRAND TOTAL</td>
+                        <td class="grand-total-amount">{grand_total:,.2f}</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    <div class="bottom-strip">
+        <div>This is an automated email. Please do not reply directly to this message.</div>
+        <div style="margin-top:4px;"><span class="bottom-credit">Developed by <span>ASHEN</span></span></div>
+    </div>
+</div>
+</div>
+<!--[if mso | IE]>
+    </td>
+  </tr>
+</table>
+<![endif]-->
 </body>
 </html>"""
     return html
 
 
 def send_via_outlook(excel_path, brand_data, month_year):
+    _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL")
     import win32com.client
     print(f"[{sys.argv[0]}] Connecting to Outlook Application COM interface...")
     outlook = win32com.client.Dispatch("Outlook.Application")
@@ -1682,6 +1801,14 @@ def send_via_outlook(excel_path, brand_data, month_year):
     mail.To = f"{COORDINATOR_EMAIL}; {SALES_MANAGER_EMAIL}"
     mail.Subject = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     mail.HTMLBody = compose_html_body(brand_data, month_year, excel_path)
+    if os.path.exists(COMPANY_LOGO_PATH):
+        logo_att = mail.Attachments.Add(os.path.abspath(COMPANY_LOGO_PATH))
+        try:
+            logo_att.PropertyAccessor.SetProperty(
+                "http://schemas.microsoft.com/mapi/proptag/0x3712001F", "logo_img"
+            )
+        except Exception:
+            pass
     mail.Attachments.Add(os.path.abspath(excel_path))
     print(f"[{sys.argv[0]}] Dispatching email via Outlook desktop client...")
     mail.Send()
@@ -1689,6 +1816,7 @@ def send_via_outlook(excel_path, brand_data, month_year):
 
 
 def send_via_smtp(excel_path, brand_data, month_year):
+    _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
     print(f"[{sys.argv[0]}] Connecting to SMTP Server: {SMTP_SERVER}:{SMTP_PORT}...")
     msg = MIMEMultipart("related")
     msg["Subject"] = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
@@ -1698,6 +1826,13 @@ def send_via_smtp(excel_path, brand_data, month_year):
     msg_alt = MIMEMultipart("alternative")
     msg.attach(msg_alt)
     msg_alt.attach(MIMEText(compose_html_body(brand_data, month_year, excel_path), "html"))
+
+    if os.path.exists(COMPANY_LOGO_PATH):
+        with open(COMPANY_LOGO_PATH, "rb") as img_f:
+            logo_part = MIMEImage(img_f.read(), _subtype="png")
+        logo_part.add_header("Content-ID", "<logo_img>")
+        logo_part.add_header("Content-Disposition", "inline", filename="ekway_logo.png")
+        msg.attach(logo_part)
 
     part = MIMEBase("application", "octet-stream")
     with open(excel_path, "rb") as f:
@@ -1738,6 +1873,11 @@ def send_email_report(excel_path):
 # ================= MAIN EXECUTION PIPELINE =================
 
 def main():
+    required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS", "COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"]
+    if EMAIL_METHOD.lower() == "smtp":
+        required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
+    _require_env_vars(*required_vars)
+
     start_time = time.time()
     log("=== STARTING FULLY AUTOMATED REPORT PIPELINE ===")
     
