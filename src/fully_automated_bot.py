@@ -170,6 +170,8 @@ def _load_google_report_rules():
             f"Warning: No 'Discount %' column/values found in {source_desc} (BRAND_MASTER); "
             f"using default {default_pct*100:g}% until 'Discount %' is populated."
         )
+    if rules.get("has_excluded_customers_tab"):
+        log(f"Loaded {len(rules['excluded_customers'])} active EXCLUDED_CUSTOMERS from {source_desc}.")
     if rules["has_settings_tab"]:
         log(
             f"Loaded calculation SETTINGS from {source_desc}: "

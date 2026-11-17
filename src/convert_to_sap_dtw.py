@@ -46,6 +46,7 @@ MASTER_TABS: tuple[str, ...] = (
 OPTIONAL_SETTINGS_TABS: tuple[str, ...] = (
     "SETTINGS",
     "SAP_SETTINGS",
+    "EXCLUDED_CUSTOMERS",
 )
 WORKING_SHEET_NAME = "Sheet"
 
@@ -305,6 +306,7 @@ class MasterConfig:
     costing_code_5: str = COSTING_CODE_5
     num_at_card_tag: str = NUM_AT_CARD_TAG
     has_settings_tab: bool = False
+    has_excluded_customers_tab: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +691,45 @@ def build_master_config_from_tables(
         else SAP_SERIES
     )
 
+    excl_tab_rows = tables.get("EXCLUDED_CUSTOMERS")
+    has_excluded_customers_tab = bool(excl_tab_rows)
+    if has_excluded_customers_tab:
+        excl_col_candidates = ("Customer Code", "Cus.code", "CardCode", "CustomerCode")
+        header_idx_ec: int | None = None
+        ec_header: list[str] = []
+        for idx, row in enumerate(excl_tab_rows[:5]):
+            cleaned = [str(c).strip() if c is not None else "" for c in row]
+            if any(col in cleaned for col in excl_col_candidates):
+                header_idx_ec = idx
+                ec_header = cleaned
+                break
+        if header_idx_ec is None:
+            raise ValueError(
+                "Master tab 'EXCLUDED_CUSTOMERS' missing required header column: "
+                f"one of {list(excl_col_candidates)}"
+            )
+        code_col_idx = next(i for i, h in enumerate(ec_header) if h in excl_col_candidates)
+        active_col_idx = next((i for i, h in enumerate(ec_header) if h == "Active"), None)
+        excluded_list: list[str] = []
+        seen_excl: set[str] = set()
+        for row in excl_tab_rows[header_idx_ec + 1:]:
+            if not row or all(v is None or str(v).strip() == "" for v in row):
+                continue
+            raw_code = row[code_col_idx] if code_col_idx < len(row) else None
+            if raw_code is None or str(raw_code).strip() == "":
+                continue
+            if active_col_idx is not None:
+                active_val = row[active_col_idx] if active_col_idx < len(row) else None
+                if not _is_active_flag(active_val):
+                    continue
+            cleaned_code = str(raw_code).strip().upper()
+            if cleaned_code not in seen_excl:
+                seen_excl.add(cleaned_code)
+                excluded_list.append(cleaned_code)
+        excluded_customers = tuple(excluded_list)
+    else:
+        excluded_customers = _parse_csv_tokens(settings_map.get("EXCLUDED_CUSTOMERS"), DEFAULT_EXCLUDED_CUSTOMERS)
+
     return MasterConfig(
         rep_map=rep_map,
         brand_lookup=brand_lookup,
@@ -697,7 +738,7 @@ def build_master_config_from_tables(
         default_discount_rate=default_discount_rate,
         min_sales_threshold=min_sales_threshold,
         cash_discount_rates=_parse_rate_tuple(settings_map.get("CASH_DISCOUNT_RATES"), DEFAULT_CASH_DISCOUNT_RATES),
-        excluded_customers=_parse_csv_tokens(settings_map.get("EXCLUDED_CUSTOMERS"), DEFAULT_EXCLUDED_CUSTOMERS),
+        excluded_customers=excluded_customers,
         excluded_reps=_parse_csv_tokens(settings_map.get("EXCLUDED_REPS"), DEFAULT_EXCLUDED_REPS),
         vat_divisor=vat_divisor,
         doc_type=_setting_str("DOC_TYPE", DOC_TYPE),
@@ -709,6 +750,7 @@ def build_master_config_from_tables(
         costing_code_5=_setting_str("COSTING_CODE_5", COSTING_CODE_5),
         num_at_card_tag=_setting_str("NUM_AT_CARD_TAG", NUM_AT_CARD_TAG),
         has_settings_tab=has_settings_tab,
+        has_excluded_customers_tab=has_excluded_customers_tab,
     )
 
 
@@ -725,7 +767,7 @@ def fetch_report_rules(
     sheet_id: str | None = None,
     reauth: bool = False,
 ) -> dict[str, Any]:
-    """Fetch per-brand Discount % ratios and calculation SETTINGS live from Google Sheets."""
+    """Fetch per-brand Discount % ratios, EXCLUDED_CUSTOMERS, and SETTINGS live from Google Sheets."""
     _load_env_file()
     resolved_id = extract_spreadsheet_id(sheet_id)
     cfg = load_master_from_google_sheets(resolved_id, reauth=reauth)
@@ -738,6 +780,7 @@ def fetch_report_rules(
         "excluded_reps": cfg.excluded_reps,
         "vat_divisor": float(cfg.vat_divisor),
         "has_settings_tab": cfg.has_settings_tab,
+        "has_excluded_customers_tab": cfg.has_excluded_customers_tab,
         "source_desc": cfg.master_source,
     }
 
@@ -1641,10 +1684,11 @@ def main() -> int:
         print(f"Active Brand Keys: {len(cfg.brand_lookup)}")
         print(f"Discount % Keys  : {len(cfg.brand_discounts)}"
               + (" (none set yet — add 'Discount %' column to BRAND_MASTER)" if not cfg.brand_discounts else ""))
+        print(f"EXCLUDED_CUSTS   : {'Loaded' if cfg.has_excluded_customers_tab else 'Fallback'} "
+              f"({len(cfg.excluded_customers)} codes: {', '.join(cfg.excluded_customers) or '(none)'})")
         print(f"SETTINGS Tab     : {'Loaded' if cfg.has_settings_tab else 'Not found (using safe defaults)'}")
         print(f"  Default %      : {cfg.default_discount_rate * Decimal('100'):g}% | Min Threshold: {cfg.min_sales_threshold:,.0f}")
         print(f"  Cash Disc Tiers: {cfg.cash_discount_rates} | VAT Divisor: {cfg.vat_divisor}")
-        print(f"  Excluded Custs : {', '.join(cfg.excluded_customers) or '(none)'}")
         print(f"  Excluded Reps  : {', '.join(cfg.excluded_reps) or '(none)'}")
         print("=" * 68)
         return 0
