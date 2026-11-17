@@ -10,8 +10,6 @@ __pycache__/
 EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
 Temp_Downloads/
 Sales_Raw_Data/
-Run Headmode on Browser/Temp_Downloads/
-Run Headmode on Browser/Sales_Raw_Data/
 
 # Environment & credentials files
 .env
