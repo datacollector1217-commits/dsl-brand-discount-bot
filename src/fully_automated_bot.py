@@ -295,6 +295,37 @@ def autofit_sheet_columns(sheet, start_row=1):
 
 # ================= DOWN-LOADER =================
 
+def _extract_apex_session_id(url):
+    match = re.search(r"[?&]session=([^&#]+)", url or "")
+    if match:
+        return match.group(1)
+    if url and "f?p=" in url:
+        parts = url.split("f?p=", 1)[1].split(":")
+        if len(parts) >= 3 and parts[2]:
+            return parts[2]
+    return None
+
+def _open_apex_report_page(driver, wait, link_locator, apex_page_id, item_id, label):
+    """Click the Home report link when available, otherwise navigate directly to the APEX page."""
+    try:
+        link = WebDriverWait(driver, 5).until(EC.element_to_be_clickable(link_locator))
+        driver.execute_script("arguments[0].click();", link)
+        wait_for_apex_loading(driver, wait)
+        wait.until(EC.presence_of_element_located((By.ID, item_id)))
+        return
+    except Exception:
+        pass
+
+    session_id = _extract_apex_session_id(driver.current_url)
+    if not session_id:
+        raise RuntimeError(f"Could not find APEX session ID for '{label}' at {driver.current_url}")
+    ords_prefix = driver.current_url.split("/ords/", 1)[0] + "/ords/"
+    direct_url = f"{ords_prefix}f?p=100:{apex_page_id}:{session_id}"
+    log(f" Home link for '{label}' unavailable; opening APEX page {apex_page_id} directly...")
+    driver.get(direct_url)
+    wait_for_apex_loading(driver, wait)
+    wait.until(EC.presence_of_element_located((By.ID, item_id)))
+
 def run_downloader(headless=True):
     _require_env_vars("LOGIN_URL", "DSL_USER", "DSL_PASS")
     clean_folders()
@@ -335,14 +366,19 @@ def run_downloader(headless=True):
             driver.execute_script("arguments[0].click();", btn)
         except: 
             driver.execute_script("apex.submit('LOGIN');")
+        wait.until(lambda d: _extract_apex_session_id(d.current_url) is not None)
+        wait_for_apex_loading(driver, wait)
         log(" Logged in.")
 
         log(" Navigating to Report...")
-        link = wait.until(EC.element_to_be_clickable((By.LINK_TEXT, "Invoice Wise Sales Details")))
-        driver.execute_script("arguments[0].click();", link)
-        wait_for_apex_loading(driver, wait)
-        
-        wait.until(EC.presence_of_element_located((By.ID, "P179_DEP")))
+        _open_apex_report_page(
+            driver,
+            wait,
+            (By.LINK_TEXT, "Invoice Wise Sales Details"),
+            179,
+            "P179_DEP",
+            "Invoice Wise Sales Details",
+        )
 
         for dept in DEPARTMENTS:
             dept_name = dept["name"]
@@ -451,11 +487,14 @@ def run_downloader(headless=True):
         wait_for_apex_loading(driver, wait)
         
         log(" Navigating to Credit Notes Report...")
-        cn_link = wait.until(EC.element_to_be_clickable((By.PARTIAL_LINK_TEXT, "Credit Notes Detail Report - Dealer-Wise")))
-        driver.execute_script("arguments[0].click();", cn_link)
-        wait_for_apex_loading(driver, wait)
-        
-        wait.until(EC.presence_of_element_located((By.ID, "P432_DEP")))
+        _open_apex_report_page(
+            driver,
+            wait,
+            (By.PARTIAL_LINK_TEXT, "Credit Notes Detail Report - Dealer-Wise"),
+            432,
+            "P432_DEP",
+            "Credit Notes Detail Report - Dealer-Wise",
+        )
         
         for dept in DEPARTMENTS:
             dept_name = dept["name"]
@@ -467,11 +506,11 @@ def run_downloader(headless=True):
                 driver.execute_script(f"apex.item('P432_ENDATE').setValue('{END_DATE}');")
                 
                 try: 
-                    refresh_btn = driver.find_element(By.XPATH, "//button[contains(text(), 'Refresh')]")
+                    refresh_btn = driver.find_element(By.ID, "B110254407790833785")
                     driver.execute_script("arguments[0].click();", refresh_btn)
                 except: 
                     try:
-                        refresh_btn = driver.find_element(By.ID, "B110254407790833785")
+                        refresh_btn = driver.find_element(By.XPATH, "//button[contains(., 'Refresh')]")
                         driver.execute_script("arguments[0].click();", refresh_btn)
                     except:
                         driver.execute_script("apex.submit('REFRESH');")
