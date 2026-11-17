@@ -126,6 +126,34 @@ COMPANY_LOGO_PATH = os.path.join(BASE_DIR, "ekway_logo.png")
 def log(msg):
     print(f"[{dt.now().strftime('%H:%M:%S')}] {msg}")
 
+def _format_percent_num_fmt(rate):
+    try:
+        pct = round(float(rate) * 100.0, 4)
+        return "0%" if pct.is_integer() else "0.0%"
+    except (TypeError, ValueError):
+        return "0%"
+
+def _load_google_brand_discounts():
+    import convert_to_sap_dtw
+    rates, source_desc = convert_to_sap_dtw.fetch_brand_discount_rates()
+    if rates:
+        log(f"Loaded Discount % for {len(rates)} brand/alias keys from {source_desc}.")
+    else:
+        log(
+            f"Warning: No 'Discount %' column/values found in {source_desc} (BRAND_MASTER); "
+            "defaulting missing brands to 10% (0.10) until 'Discount %' is populated."
+        )
+    return rates
+
+def _resolve_brand_discount(brand_label, brand_rates, warned_brands):
+    key = str(brand_label or "").strip().upper()
+    if key in brand_rates:
+        return float(brand_rates[key])
+    if key not in warned_brands:
+        warned_brands.add(key)
+        log(f"Warning: Brand '{brand_label}' missing 'Discount %' in Google Sheets BRAND_MASTER; using 10% (0.10).")
+    return 0.10
+
 def clean_folders():
     for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
         if os.path.exists(d): 
@@ -484,6 +512,8 @@ def run_downloader(headless=True):
 
 def run_sales_processing(input_file, output_file):
     log(f"Loading Sales input '{input_file}'...")
+    brand_discount_rates = _load_google_brand_discounts()
+    warned_discount_brands = set()
     try:
         df = pd.read_excel(input_file, sheet_name="Ekway Sales Details")
     except PermissionError:
@@ -684,7 +714,11 @@ def run_sales_processing(input_file, output_file):
                 gross_amnt = invoice_amnt_with_vat / divisor * 100.0
             else:
                 gross_amnt = invoice_amnt_with_vat
-            add_value = gross_amnt * 0.10
+            effective_brand = brand_val if brand_name == "3BS" else brand_name
+            add_dis_rate = _resolve_brand_discount(
+                effective_brand, brand_discount_rates, warned_discount_brands
+            )
+            add_value = gross_amnt * add_dis_rate
             
             row_dict = {
                 "Cus.code": cus_code,
@@ -697,7 +731,7 @@ def run_sales_processing(input_file, output_file):
                 "VAT AMNT": row["Line Vat Amnt"],
                 "INVOICE AMNT WITH VAT": invoice_amnt_with_vat,
                 "GROSS AMNT": gross_amnt,
-                "ADD DIS": 0.10,
+                "ADD DIS": add_dis_rate,
                 "ADD VALUE": add_value,
                 "Brand_Group": brand_name,
                 "BRAND": brand_val,
@@ -767,7 +801,7 @@ def run_sales_processing(input_file, output_file):
                     elif col_idx == 5:
                         c.number_format = format_disc
                     elif col_idx == 11:
-                        c.number_format = "0%"
+                        c.number_format = _format_percent_num_fmt(row["ADD DIS"])
                         
                     if col_idx == 11: c.fill = accent1_fill
                     elif col_idx == 12: c.fill = accent2_fill
@@ -1238,7 +1272,7 @@ def run_returns_processing(credit_note_file, sales_file):
             ws._cells[(current_row, col_gross)].number_format = '#,##0.00'
             c_add_val.number_format = '#,##0.00'
             if col_add_dis:
-                ws._cells[(current_row, col_add_dis)].number_format = '0%'
+                ws._cells[(current_row, col_add_dis)].number_format = _format_percent_num_fmt(row_dict.get("ADD DIS"))
             for c_idx in [2, 7, 8, 9]:
                 if c_idx <= len(headers):
                     ws._cells[(current_row, c_idx)].number_format = '#,##0.00'
@@ -1977,6 +2011,24 @@ def main():
 
         # Step 6: Cleanup raw temporary files
         run_workspace_cleanup()
+
+        # Step 6b: Append SAP B1 DTW Upload sheets (Sheet, H, D) right after ADD DIS
+        try:
+            import convert_to_sap_dtw
+            log(f"Embedding SAP B1 DTW sheets (Sheet, H, D) into '{user_filename}'...")
+            dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
+                user_filename,
+                posting_date=dt.now().date(),
+                insert_after="ADD DIS",
+            )
+            log(
+                f"Embedded {dtw_summary['total_records']} SAP DTW records "
+                f"(ADD VALUE={dtw_summary['total_add_value']:,.2f}, "
+                f"UnitPrice W/O VAT={dtw_summary['total_wo_rounded']:,.2f})."
+            )
+        except Exception as sap_err:
+            log(f"Error embedding SAP B1 DTW sheets: {sap_err}")
+            return
         
         # Step 7: Send report email
         try:

@@ -13,12 +13,18 @@ Sales_Raw_Data/
 Run Headmode on Browser/Temp_Downloads/
 Run Headmode on Browser/Sales_Raw_Data/
 
-# Environment files
+# Environment & credentials files
 .env
 .env.local
 .env.production
 .env.development
 .env.staging
+service_account.json
+google_service_account.json
+credentials.json
+oauth_credentials.json
+client_secret*.json
+token.json
 
 # Logs
 *.log

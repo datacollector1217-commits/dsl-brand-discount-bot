@@ -37,6 +37,8 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           COORDINATOR_EMAIL: ${{ secrets.COORDINATOR_EMAIL }}
           SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
         run: |
           python fully_automated_bot.py
 
