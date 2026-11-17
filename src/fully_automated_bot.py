@@ -17,7 +17,7 @@ from email.mime.image import MIMEImage
 from email import encoders
 import pandas as pd
 import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import Font, PatternFill, Border, Side
 from openpyxl.worksheet.views import Selection
 from openpyxl.workbook.views import BookView
 
@@ -31,7 +31,10 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 # ================= CONFIGURATIONS =================
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(SRC_DIR)
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 
 def _load_env_file(env_path):
@@ -58,6 +61,7 @@ def _require_env_vars(*names):
 
 
 _load_env_file(os.path.join(BASE_DIR, ".env"))
+_load_env_file(os.path.join(BASE_DIR, "config", ".env"))
 
 LOGIN_URL = os.environ.get("LOGIN_URL")
 DSL_USER = os.environ.get("DSL_USER")
@@ -83,7 +87,6 @@ DEPARTMENTS = [
 ]
 
 # Calculate start and end dates (support command line arguments for specific month/year)
-import sys
 today = dt.now()
 first_day_this_month = today.replace(day=1)
 last_day_prev_month = first_day_this_month - timedelta(days=1)
@@ -115,16 +118,34 @@ if target_month is not None:
 START_DATE = first_day_prev_month.strftime("%d/%m/%y")
 END_DATE = last_day_prev_month.strftime("%d/%m/%y")
 
-# Resolve all paths relative to the script location (ideal for scheduled server runs)
-DOWNLOAD_DIR = os.path.join(BASE_DIR, "Temp_Downloads") 
-RAW_DATA_DIR = os.path.join(BASE_DIR, "Sales_Raw_Data") 
+# Resolve workspace paths cleanly from src/ parent (project root)
+WORK_DIR = os.path.join(BASE_DIR, ".tmp_work")
+DOWNLOAD_DIR = os.path.join(WORK_DIR, "Temp_Downloads")
+RAW_DATA_DIR = os.path.join(WORK_DIR, "Sales_Raw_Data")
 ABS_DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
-COMPANY_LOGO_PATH = os.path.join(BASE_DIR, "ekway_logo.png")
+REPORTS_DIR = os.path.join(BASE_DIR, "reports")
+_ASSET_LOGO_PATH = os.path.join(BASE_DIR, "assets", "ekway_logo.png")
+COMPANY_LOGO_PATH = _ASSET_LOGO_PATH if os.path.exists(_ASSET_LOGO_PATH) else os.path.join(BASE_DIR, "ekway_logo.png")
 
 # ================= HELPER FUNCTIONS =================
 
 def log(msg):
     print(f"[{dt.now().strftime('%H:%M:%S')}] {msg}")
+
+def _set_windows_file_attr(path, attrs):
+    """Best-effort Windows file attribute update (0x02 hidden, 0x80 normal)."""
+    if os.name == 'nt' and path:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(path, attrs)
+        except Exception:
+            pass
+
+def _remove_file_if_exists(path):
+    """Clear Windows read-only/hidden attributes and remove file if present."""
+    if os.path.exists(path):
+        _set_windows_file_attr(path, 0x80)
+        os.remove(path)
 
 def _format_percent_num_fmt(rate):
     try:
@@ -909,13 +930,9 @@ def run_sales_processing(input_file, output_file):
         return False
     
     if os.name == 'nt' and input_file:
-        try:
-            import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(input_file, 0x02)
-            log(f"Hidden base file: '{input_file}'")
-        except Exception as e:
-            log(f"Warning: Could not hide base file: {e}")
-            
+        _set_windows_file_attr(input_file, 0x02)
+        log(f"Hidden base file: '{input_file}'")
+
     return True
 
 # ================= LEVEL 2: CREDIT NOTES PROCESSING =================
@@ -1076,13 +1093,9 @@ def run_credit_notes_processing(input_file, output_file):
         return False
         
     if os.name == 'nt' and input_file:
-        try:
-            import ctypes
-            ctypes.windll.kernel32.SetFileAttributesW(input_file, 0x02)
-            log(f"Hidden base file: '{input_file}'")
-        except Exception as e:
-            log(f"Warning: Could not hide base file: {e}")
-            
+        _set_windows_file_attr(input_file, 0x02)
+        log(f"Hidden base file: '{input_file}'")
+
     return True
 
 # ================= LEVEL 2: RETURNS COMBINATION =================
@@ -1466,16 +1479,12 @@ def run_returns_processing(credit_note_file, sales_file):
         match = re.search(r"\(([^)]+)\)", title_val)
         if match:
             month_year = match.group(1).strip()
-            user_filename = os.path.join(BASE_DIR, f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year}.xlsx")
-            if os.path.exists(user_filename):
-                if os.name == 'nt':
-                    try:
-                        import ctypes
-                        ctypes.windll.kernel32.SetFileAttributesW(user_filename, 0x80)
-                    except: pass
-                try:
-                    os.remove(user_filename)
-                except: pass
+            os.makedirs(REPORTS_DIR, exist_ok=True)
+            user_filename = os.path.join(REPORTS_DIR, f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year}.xlsx")
+            try:
+                _remove_file_if_exists(user_filename)
+            except Exception:
+                pass
             shutil.copy(sales_file, user_filename)
             log(f"Created user-friendly copy: '{user_filename}'")
             
@@ -1492,25 +1501,18 @@ def run_returns_processing(credit_note_file, sales_file):
 
 def run_workspace_cleanup():
     log("Cleaning temporary folders and raw files...")
-    # Remove raw downloads
-    for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
+    for d in [DOWNLOAD_DIR, RAW_DATA_DIR, WORK_DIR]:
         if os.path.exists(d):
             try:
                 shutil.rmtree(d)
             except Exception as e:
                 log(f"Warning: Could not remove directory {d}: {e}")
-                
-    # Remove base copy files in root
+
     for filename in ["Ekway Sales Details.xlsx", "Ekway Credit Notes Details.xlsx"]:
         filepath = os.path.join(BASE_DIR, filename)
         if os.path.exists(filepath):
-            if os.name == 'nt':
-                try:
-                    import ctypes
-                    ctypes.windll.kernel32.SetFileAttributesW(filepath, 0x80)
-                except: pass
             try:
-                os.remove(filepath)
+                _remove_file_if_exists(filepath)
                 log(f"Cleaned temporary raw file: {filename}")
             except Exception as e:
                 log(f"Warning: Could not remove temporary raw file {filepath}: {e}")
@@ -1944,53 +1946,40 @@ def main():
         # Step 1: Headless Downloader
         run_downloader(headless=headless)
         
-        # Step 2: Copy raw files to script folder
+        # Step 2: Prepare raw files inside temporary work folder
         log("Preparing raw files for processing...")
+        os.makedirs(WORK_DIR, exist_ok=True)
         sales_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Sales_Raw.xlsx")
         cn_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Credit_Notes_Raw.xlsx")
-        
-        target_sales_path = os.path.join(BASE_DIR, "Ekway Sales Details.xlsx")
-        target_cn_path = os.path.join(BASE_DIR, "Ekway Credit Notes Details.xlsx")
 
-        if os.path.exists(target_sales_path):
-            if os.name == 'nt':
-                try:
-                    import ctypes
-                    ctypes.windll.kernel32.SetFileAttributesW(target_sales_path, 0x80)
-                except: pass
-            os.remove(target_sales_path)
-            
-        if os.path.exists(target_cn_path):
-            if os.name == 'nt':
-                try:
-                    import ctypes
-                    ctypes.windll.kernel32.SetFileAttributesW(target_cn_path, 0x80)
-                except: pass
-            os.remove(target_cn_path)
+        target_sales_path = os.path.join(WORK_DIR, "Ekway Sales Details.xlsx")
+        target_cn_path = os.path.join(WORK_DIR, "Ekway Credit Notes Details.xlsx")
+        _remove_file_if_exists(target_sales_path)
+        _remove_file_if_exists(target_cn_path)
 
         if os.path.exists(sales_raw_path):
             shutil.copy(sales_raw_path, target_sales_path)
-            log("Copied Sales Raw file to root.")
+            log("Copied Sales Raw file to work directory.")
         else:
             log("Error: Sales Raw file not found! Pipeline aborted.")
             return
 
         if os.path.exists(cn_raw_path):
             shutil.copy(cn_raw_path, target_cn_path)
-            log("Copied Credit Notes Raw file to root.")
+            log("Copied Credit Notes Raw file to work directory.")
         else:
             log("Error: Credit Notes Raw file not found! Pipeline aborted.")
             return
 
         # Step 3: Sales Processing (Level 1)
-        sales_processed_path = os.path.join(BASE_DIR, "Ekway Sales Details Processed.xlsx")
+        sales_processed_path = os.path.join(WORK_DIR, "Ekway Sales Details Processed.xlsx")
         success = run_sales_processing(target_sales_path, sales_processed_path)
         if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
             log("Error: Sales processing failed! Sales report was not generated. Pipeline aborted.")
             return
 
         # Step 4: Credit Notes Processing (Level 2 Part 1)
-        cn_processed_path = os.path.join(BASE_DIR, "Ekway Credit Notes Details Processed.xlsx")
+        cn_processed_path = os.path.join(WORK_DIR, "Ekway Credit Notes Details Processed.xlsx")
         success = run_credit_notes_processing(target_cn_path, cn_processed_path)
         if not success or not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
             log("Error: Credit Notes processing failed! Credit report was not generated. Pipeline aborted.")

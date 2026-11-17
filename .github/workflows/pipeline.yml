@@ -40,11 +40,11 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
         run: |
-          python fully_automated_bot.py
+          python src/fully_automated_bot.py
 
       - name: Upload finalized discount report artifact
         uses: actions/upload-artifact@v4
         with:
           name: ekway-discount-reports
-          path: EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
+          path: reports/EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
           if-no-files-found: error

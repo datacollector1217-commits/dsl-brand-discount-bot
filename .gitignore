@@ -8,10 +8,14 @@ __pycache__/
 *Sales Details*.xlsx
 *Credit Notes*.xlsx
 EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
+.tmp_work/
+reports/
+archive/
 Temp_Downloads/
 Sales_Raw_Data/
 
 # Environment & credentials files
+config/
 .env
 .env.local
 .env.production

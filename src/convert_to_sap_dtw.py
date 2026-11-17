@@ -286,13 +286,29 @@ class MasterConfig:
 # Google Sheets API v4 & shared master table loaders
 # ---------------------------------------------------------------------------
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parent
+
+
+def _search_dirs(*preferred: Path) -> list[Path]:
+    """Return deduplicated existing directories in priority order."""
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for candidate in preferred:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(resolved)
+    return ordered
+
+
 def _load_env_file() -> None:
     """Load optional .env values if python-dotenv is available."""
     try:
         from dotenv import load_dotenv
     except ImportError:
         return
-    for env_dir in (Path.cwd(), Path(__file__).resolve().parent):
+    for env_dir in _search_dirs(Path.cwd(), PROJECT_ROOT, PROJECT_ROOT / "config", SCRIPT_DIR):
         env_path = env_dir / ".env"
         if env_path.is_file():
             load_dotenv(env_path, override=False)
@@ -320,8 +336,7 @@ def _find_first_file(env_keys: tuple[str, ...], patterns: tuple[str, ...]) -> Pa
                 raise FileNotFoundError(f"Credential file in {key} not found: {path}")
             return path
 
-    search_dirs = [Path.cwd(), Path(__file__).resolve().parent]
-    for folder in search_dirs:
+    for folder in _search_dirs(Path.cwd(), PROJECT_ROOT / "config", PROJECT_ROOT, SCRIPT_DIR):
         for pattern in patterns:
             matches = sorted(p for p in folder.glob(pattern) if p.is_file())
             if matches:
@@ -333,7 +348,8 @@ def _resolve_oauth_token_path() -> Path:
     token_env = os.environ.get("GOOGLE_OAUTH_TOKEN_FILE", "").strip()
     if token_env:
         return Path(token_env).expanduser().resolve()
-    return Path(__file__).resolve().parent / "token.json"
+    config_dir = PROJECT_ROOT / "config"
+    return (config_dir if config_dir.is_dir() else PROJECT_ROOT) / "token.json"
 
 
 def _create_sheets_session(
@@ -403,10 +419,10 @@ def _create_sheets_session(
         f"Live master sheet: {sheet_url}\n"
         "Provide ONE of the following:\n"
         "  1. Service Account JSON (recommended for any Google Cloud account / GitHub Actions):\n"
-        "     Place 'service_account.json' next to this script (or set GOOGLE_SERVICE_ACCOUNT_FILE / GOOGLE_SERVICE_ACCOUNT_JSON)\n"
+        "     Place 'config/service_account.json' (or set GOOGLE_SERVICE_ACCOUNT_FILE / GOOGLE_SERVICE_ACCOUNT_JSON)\n"
         "     and share the Google Sheet (Viewer) with the service account email.\n"
         "  2. OAuth Desktop Client JSON (sign in with ANY Google account once):\n"
-        "     Place 'credentials.json' or 'client_secret*.json' next to this script (or set GOOGLE_OAUTH_CLIENT_FILE).\n"
+        "     Place 'config/credentials.json' or 'client_secret*.json' (or set GOOGLE_OAUTH_CLIENT_FILE).\n"
         "  3. API Key (if sheet is link-shared as Viewer): set GOOGLE_SHEETS_API_KEY."
     )
 
@@ -651,13 +667,8 @@ def detect_report_file(explicit_path: str | None) -> Path:
             raise FileNotFoundError(f"Input file not found: {path}")
         return path
 
-    search_dirs = [Path.cwd()]
-    script_dir = Path(__file__).resolve().parent
-    if script_dir != Path.cwd():
-        search_dirs.append(script_dir)
-
     candidates: list[Path] = []
-    for folder in search_dirs:
+    for folder in _search_dirs(Path.cwd(), PROJECT_ROOT / "reports", PROJECT_ROOT, SCRIPT_DIR):
         for p in folder.glob("EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx"):
             if p.name.startswith("~$"):
                 continue
@@ -665,7 +676,7 @@ def detect_report_file(explicit_path: str | None) -> Path:
 
     if not candidates:
         raise FileNotFoundError(
-            "No 'EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx' file found in current directory. "
+            "No 'EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx' file found in current directory or reports/. "
             "Pass --input <path> explicitly."
         )
 
@@ -1038,7 +1049,7 @@ def _write_working_sheet(
     ws: openpyxl.worksheet.worksheet.Worksheet,
     records: list[ConvertedRecord],
 ) -> None:
-    """Populate Working Table sheet ('Sheet') matching REEF_001.xlsx layout (header row 5)."""
+    """Populate Working Table sheet ('Sheet') with header on row 1."""
     headers = [
         "Cus.code", "Cus.name", "Docnum", "ADD DIS", "Invoice & %",
         "Month Tag", "NumAtCard", "Rep", "SlpCode", "ADD VALUE",
@@ -1048,13 +1059,13 @@ def _write_working_sheet(
     header_font = Font(bold=True, color="FFFFFF")
 
     for col_idx, text in enumerate(headers, start=1):
-        cell = ws.cell(row=5, column=col_idx, value=text)
+        cell = ws.cell(row=1, column=col_idx, value=text)
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center")
 
     acct_fmt = '#,##0.00'
-    for row_offset, rec in enumerate(records, start=6):
+    for row_offset, rec in enumerate(records, start=2):
         row_vals = [
             rec.cus_code,
             rec.cus_name,
@@ -1082,7 +1093,7 @@ def _write_working_sheet(
     widths = [12, 34, 11, 10, 14, 24, 34, 8, 9, 14, 14, 14, 14, 12, 11]
     for col_idx, w in enumerate(widths, start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = w
-    ws.freeze_panes = "A6"
+    ws.freeze_panes = "A2"
 
 
 def _write_dtw_sheet(
