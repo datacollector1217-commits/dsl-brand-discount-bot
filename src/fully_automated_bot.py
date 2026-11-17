@@ -154,26 +154,44 @@ def _format_percent_num_fmt(rate):
     except (TypeError, ValueError):
         return "0%"
 
-def _load_google_brand_discounts():
+def _is_cash_discount(disc_pct, cash_rates):
+    return any(abs(float(disc_pct) - float(r)) < 1e-6 for r in cash_rates)
+
+def _load_google_report_rules():
     import convert_to_sap_dtw
-    rates, source_desc = convert_to_sap_dtw.fetch_brand_discount_rates()
+    rules = convert_to_sap_dtw.fetch_report_rules()
+    rates = rules["brand_rates"]
+    default_pct = rules["default_discount_rate"]
+    source_desc = rules["source_desc"]
     if rates:
         log(f"Loaded Discount % for {len(rates)} brand/alias keys from {source_desc}.")
     else:
         log(
             f"Warning: No 'Discount %' column/values found in {source_desc} (BRAND_MASTER); "
-            "defaulting missing brands to 10% (0.10) until 'Discount %' is populated."
+            f"using default {default_pct*100:g}% until 'Discount %' is populated."
         )
-    return rates
+    if rules["has_settings_tab"]:
+        log(
+            f"Loaded calculation SETTINGS from {source_desc}: "
+            f"Default={default_pct*100:g}%, MinSales={rules['min_sales_threshold']:,.0f}, "
+            f"CashDisc={rules['cash_discount_rates']}, ExclCust={len(rules['excluded_customers'])}, "
+            f"ExclReps={rules['excluded_reps']}"
+        )
+    else:
+        log(
+            f"Note: No 'SETTINGS' tab found in {source_desc}; "
+            f"using safe default rules (Default={default_pct*100:g}%, MinSales={rules['min_sales_threshold']:,.0f})."
+        )
+    return rules
 
-def _resolve_brand_discount(brand_label, brand_rates, warned_brands):
+def _resolve_brand_discount(brand_label, brand_rates, default_rate, warned_brands):
     key = str(brand_label or "").strip().upper()
     if key in brand_rates:
         return float(brand_rates[key])
     if key not in warned_brands:
         warned_brands.add(key)
-        log(f"Warning: Brand '{brand_label}' missing 'Discount %' in Google Sheets BRAND_MASTER; using 10% (0.10).")
-    return 0.10
+        log(f"Warning: Brand '{brand_label}' missing 'Discount %' in Google Sheets BRAND_MASTER; using {default_rate*100:g}%.")
+    return float(default_rate)
 
 def clean_folders():
     for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
@@ -531,9 +549,15 @@ def run_downloader(headless=True):
 
 # ================= LEVEL 1: SALES PROCESSING =================
 
-def run_sales_processing(input_file, output_file):
+def run_sales_processing(input_file, output_file, rules=None):
     log(f"Loading Sales input '{input_file}'...")
-    brand_discount_rates = _load_google_brand_discounts()
+    rules = rules or _load_google_report_rules()
+    brand_discount_rates = rules["brand_rates"]
+    default_discount_rate = float(rules["default_discount_rate"])
+    min_sales_threshold = float(rules["min_sales_threshold"])
+    cash_discount_rates = tuple(rules["cash_discount_rates"])
+    excluded_cus_codes = {str(c).strip().upper() for c in rules["excluded_customers"]}
+    excluded_reps = {str(r).strip().upper() for r in rules["excluded_reps"]}
     warned_discount_brands = set()
     try:
         df = pd.read_excel(input_file, sheet_name="Ekway Sales Details")
@@ -696,10 +720,9 @@ def run_sales_processing(input_file, output_file):
         df_details = df_group.groupby(group_cols, as_index=False)[agg_cols].sum()
         
         kept_data = []
-        excluded_cus_codes = ["ELCA10008", "ELCA11384", "ELCA11386", "ELCA11404"]
         df_clean_rows = df_sales_group[
-            (~df_sales_group["Cus.code"].isin(excluded_cus_codes)) & 
-            (df_sales_group["Rep"].astype(str).str.strip() != "E31")
+            (~df_sales_group["Cus.code"].astype(str).str.strip().str.upper().isin(excluded_cus_codes)) &
+            (~df_sales_group["Rep"].astype(str).str.strip().str.upper().isin(excluded_reps))
         ]
         clean_total_sale_lookup = df_clean_rows.groupby("Cus.code")["Lineamntwithvat"].sum().to_dict()
         
@@ -714,30 +737,33 @@ def run_sales_processing(input_file, output_file):
             excl_reason = ""
             sort_key = ""
             
-            # Exclusion 1: Discount already given (Discount% is not 5 or 7.5 but > 0)
-            if float(row["Discount%"]) > 0.0 and float(row["Discount%"]) not in [5.0, 7.5]:
+            disc_pct = float(row["Discount%"])
+            cus_key = str(cus_code).strip().upper()
+            rep_key = str(rep_code).strip().upper()
+
+            # Exclusion 1: Discount already given (Discount% > 0 and not a configured cash discount tier)
+            if disc_pct > 0.0 and not _is_cash_discount(disc_pct, cash_discount_rates):
                 is_excluded = True
                 excl_reason = "Already Discounted"
                 sort_key = "1"
-            elif cus_code in excluded_cus_codes or str(rep_code).strip() == "E31":
+            elif cus_key in excluded_cus_codes or rep_key in excluded_reps:
                 is_excluded = True
                 excl_reason = "Excluded Customer/Rep"
                 sort_key = "3"
-            elif clean_total_sale < 100000.0:
+            elif clean_total_sale < min_sales_threshold:
                 is_excluded = True
                 excl_reason = "Below Threshold"
                 sort_key = "2"
                 
             invoice_amnt_with_vat = row["Lineamntwithvat"]
-            disc_pct = float(row["Discount%"])
-            if disc_pct in [5.0, 7.5]:
+            if _is_cash_discount(disc_pct, cash_discount_rates):
                 divisor = 100.0 - disc_pct
                 gross_amnt = invoice_amnt_with_vat / divisor * 100.0
             else:
                 gross_amnt = invoice_amnt_with_vat
             effective_brand = brand_val if brand_name == "3BS" else brand_name
             add_dis_rate = _resolve_brand_discount(
-                effective_brand, brand_discount_rates, warned_discount_brands
+                effective_brand, brand_discount_rates, default_discount_rate, warned_discount_brands
             )
             add_value = gross_amnt * add_dis_rate
             
@@ -812,7 +838,7 @@ def run_sales_processing(input_file, output_file):
                     c.font = default_font
                     if col_idx == 10:
                         disc_pct = float(row["Discount%"])
-                        if disc_pct > 0.0 and disc_pct != 10.0:
+                        if _is_cash_discount(disc_pct, cash_discount_rates):
                             c.value = f"=I{current_row}/{100.0 - disc_pct:g}*100"
                     elif col_idx == 12:
                         c.value = f"=J{current_row}*K{current_row}"
@@ -892,7 +918,7 @@ def run_sales_processing(input_file, output_file):
                 elif col_idx == 5:
                     c.number_format = format_disc
                 elif col_idx == 11:
-                    c.number_format = "0%"
+                    c.number_format = _format_percent_num_fmt(vals[10])
                 if col_idx == 11: c.fill = accent1_fill
                 elif col_idx == 12: c.fill = accent2_fill
                 elif col_idx == 13 and vals[12]: c.fill = brand_fill
@@ -1100,8 +1126,10 @@ def run_credit_notes_processing(input_file, output_file):
 
 # ================= LEVEL 2: RETURNS COMBINATION =================
 
-def run_returns_processing(credit_note_file, sales_file):
+def run_returns_processing(credit_note_file, sales_file, rules=None):
     log("Applying Credit Note Returns to Sales...")
+    rules = rules or _load_google_report_rules()
+    cash_discount_rates = tuple(rules["cash_discount_rates"])
     if not os.path.exists(credit_note_file):
         log(f"Error: Credit notes processed file '{credit_note_file}' not found.")
         return False
@@ -1260,7 +1288,7 @@ def run_returns_processing(credit_note_file, sales_file):
                 orig_gross_val = row_dict.get("GROSS AMNT")
                 if isinstance(orig_gross_val, str) and orig_gross_val.startswith("="):
                     disc_val = float(row_dict.get("Discount%")) if col_discount and row_dict.get("Discount%") is not None else 0.0
-                    if disc_val in [5.0, 7.5]:
+                    if _is_cash_discount(disc_val, cash_discount_rates):
                         divisor_str = f"{100.0 - disc_val:g}"
                         vals[col_gross - 1] = f"=I{current_row}/{divisor_str}*100"
                     else:
@@ -1363,8 +1391,10 @@ def run_returns_processing(credit_note_file, sales_file):
 
             if h_name in ["TOTAL SALE", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD VALUE"]:
                 cell.number_format = '#,##0.00'
-            elif h_name in ["Discount%", "ADD DIS"]:
+            elif h_name == "Discount%":
                 cell.number_format = '0%'
+            elif h_name == "ADD DIS":
+                cell.number_format = _format_percent_num_fmt(row_dict.get("ADD DIS"))
 
             if h_name == "ADD DIS":
                 cell.fill = accent1_fill
@@ -1971,9 +2001,12 @@ def main():
             log("Error: Credit Notes Raw file not found! Pipeline aborted.")
             return
 
+        # Load live Google Sheets calculation rules once (BRAND_MASTER Discount % + SETTINGS)
+        report_rules = _load_google_report_rules()
+
         # Step 3: Sales Processing (Level 1)
         sales_processed_path = os.path.join(WORK_DIR, "Ekway Sales Details Processed.xlsx")
-        success = run_sales_processing(target_sales_path, sales_processed_path)
+        success = run_sales_processing(target_sales_path, sales_processed_path, rules=report_rules)
         if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
             log("Error: Sales processing failed! Sales report was not generated. Pipeline aborted.")
             return
@@ -1993,7 +2026,7 @@ def main():
             log("Error: Credit report must be generated before making the final report! Pipeline aborted.")
             return
 
-        user_filename = run_returns_processing(cn_processed_path, sales_processed_path)
+        user_filename = run_returns_processing(cn_processed_path, sales_processed_path, rules=report_rules)
         if not user_filename or not os.path.exists(user_filename) or os.path.getsize(user_filename) == 0:
             log("Error: Returns application failed! Final report was not generated. Pipeline aborted.")
             return

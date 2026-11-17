@@ -43,9 +43,19 @@ MASTER_TABS: tuple[str, ...] = (
     "SPO_CODES",
     "BRAND_MASTER",
 )
+OPTIONAL_SETTINGS_TABS: tuple[str, ...] = (
+    "SETTINGS",
+    "SAP_SETTINGS",
+)
 WORKING_SHEET_NAME = "Sheet"
 
-# Fixed SAP B1 DTW constants (hardcoded; Brand & SPO codes live in Google Sheets)
+# Offline/fallback calculation & SAP B1 DTW defaults (overridden live by Google Sheet SETTINGS tab)
+DEFAULT_ADD_DIS = Decimal("0.10")
+DEFAULT_MIN_SALES_THRESHOLD = 100000.0
+DEFAULT_CASH_DISCOUNT_RATES: tuple[float, ...] = (5.0, 7.5)
+DEFAULT_EXCLUDED_CUSTOMERS: tuple[str, ...] = ("ELCA10008", "ELCA11384", "ELCA11386", "ELCA11404")
+DEFAULT_EXCLUDED_REPS: tuple[str, ...] = ("E31",)
+
 VAT_DIVISOR = Decimal("1.18")
 DOC_TYPE = "dDocument_Items"
 COMMENTS = "CREDIT NOTE - ADDITIONAL DISCOUNTS"
@@ -274,12 +284,27 @@ class ConvertedRecord:
 
 @dataclass(frozen=True)
 class MasterConfig:
-    """Dynamic Brand and SPO master lookups loaded live from Google Sheets API."""
+    """Dynamic Brand, SPO, and calculation settings loaded live from Google Sheets API."""
 
     rep_map: dict[str, int]
     brand_lookup: dict[str, tuple[str, str]]
     master_source: str
     brand_discounts: dict[str, Decimal] = field(default_factory=dict)
+    default_discount_rate: Decimal = DEFAULT_ADD_DIS
+    min_sales_threshold: float = DEFAULT_MIN_SALES_THRESHOLD
+    cash_discount_rates: tuple[float, ...] = DEFAULT_CASH_DISCOUNT_RATES
+    excluded_customers: tuple[str, ...] = DEFAULT_EXCLUDED_CUSTOMERS
+    excluded_reps: tuple[str, ...] = DEFAULT_EXCLUDED_REPS
+    vat_divisor: Decimal = VAT_DIVISOR
+    doc_type: str = DOC_TYPE
+    comments: str = COMMENTS
+    sap_series: int = SAP_SERIES
+    warehouse_code: str = WAREHOUSE_CODE
+    tax_code: str = TAX_CODE
+    costing_code_3: str = COSTING_CODE_3
+    costing_code_5: str = COSTING_CODE_5
+    num_at_card_tag: str = NUM_AT_CARD_TAG
+    has_settings_tab: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -431,17 +456,38 @@ def fetch_google_sheet_tables(
     spreadsheet_id: str,
     reauth: bool = False,
 ) -> tuple[dict[str, list[list[Any]]], str]:
-    """Fetch all master tabs via Google Sheets API v4 values:batchGet."""
+    """Fetch required master tabs and optional SETTINGS/SAP_SETTINGS tabs via Google Sheets API v4."""
     session, api_key, auth_mode = _create_sheets_session(spreadsheet_id, reauth=reauth)
-    url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchGet"
-    params: list[tuple[str, str]] = [
-        ("ranges", f"'{tab}'!A1:Z") for tab in MASTER_TABS
-    ]
-    params.append(("valueRenderOption", "UNFORMATTED_VALUE"))
-    if api_key:
-        params.append(("key", api_key))
-
     try:
+        meta_params: list[tuple[str, str]] = [("fields", "sheets.properties.title")]
+        if api_key:
+            meta_params.append(("key", api_key))
+        meta_resp = session.get(
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
+            params=meta_params,
+            timeout=30,
+        )
+        if meta_resp.status_code != 200:
+            raise RuntimeError(
+                f"Google Sheets API error ({meta_resp.status_code}) reading spreadsheet '{spreadsheet_id}': {meta_resp.text}"
+            )
+        existing_titles = {
+            s["properties"]["title"]
+            for s in meta_resp.json().get("sheets", [])
+            if s.get("properties", {}).get("title")
+        }
+        tabs_to_fetch = list(MASTER_TABS) + [
+            t for t in OPTIONAL_SETTINGS_TABS if t in existing_titles
+        ]
+
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchGet"
+        params: list[tuple[str, str]] = [
+            ("ranges", f"'{tab}'!A1:Z") for tab in tabs_to_fetch
+        ]
+        params.append(("valueRenderOption", "UNFORMATTED_VALUE"))
+        if api_key:
+            params.append(("key", api_key))
+
         resp = session.get(url, params=params, timeout=30)
     finally:
         session.close()
@@ -454,7 +500,7 @@ def fetch_google_sheet_tables(
     payload = resp.json()
     value_ranges = payload.get("valueRanges", [])
     tables: dict[str, list[list[Any]]] = {}
-    for tab, value_range in zip(MASTER_TABS, value_ranges):
+    for tab, value_range in zip(tabs_to_fetch, value_ranges):
         tables[tab] = value_range.get("values", [])
     return tables, f"Google Sheets API ({spreadsheet_id} via {auth_mode})"
 
@@ -576,11 +622,93 @@ def build_master_config_from_tables(
     if not brand_lookup:
         raise ValueError(f"BRAND_MASTER in '{source_desc}' yielded no active Brand -> ItemCode rows.")
 
+    settings_map: dict[str, Any] = {}
+    has_settings_tab = False
+    for opt_tab in ("SAP_SETTINGS", "SETTINGS"):
+        if opt_tab not in tables or not tables[opt_tab]:
+            continue
+        has_settings_tab = True
+        for row in _extract_table_dicts(tables[opt_tab], opt_tab, ("Setting Key", "Value")):
+            raw_key = row.get("Setting Key")
+            if raw_key is None or str(raw_key).strip() == "":
+                continue
+            settings_map[str(raw_key).strip().upper()] = row.get("Value")
+
+    def _setting_str(key: str, fallback: str) -> str:
+        val = settings_map.get(key)
+        if val is None or str(val).strip() == "":
+            return fallback
+        return str(val).strip()
+
+    def _parse_csv_tokens(raw_val: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+        if raw_val is None or str(raw_val).strip() == "":
+            return fallback
+        tokens = [t.strip().upper() for t in re.split(r"[,;\n]+", str(raw_val)) if t.strip()]
+        return tuple(tokens) if tokens else ()
+
+    def _parse_rate_tuple(raw_val: Any, fallback: tuple[float, ...]) -> tuple[float, ...]:
+        if raw_val is None or str(raw_val).strip() == "":
+            return fallback
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            val = float(raw_val)
+            return (val * 100.0 if 0 < val < 1 else val,)
+        rates: list[float] = []
+        for tok in re.split(r"[,;\n]+", str(raw_val)):
+            cleaned = tok.strip().rstrip("%").strip()
+            if not cleaned:
+                continue
+            rates.append(float(cleaned))
+        return tuple(rates) if rates else fallback
+
+    default_disc_raw = settings_map.get("DEFAULT_DISCOUNT_PCT")
+    default_discount_rate = (
+        parse_discount_rate(default_disc_raw)
+        if default_disc_raw is not None and str(default_disc_raw).strip() != ""
+        else DEFAULT_ADD_DIS
+    )
+
+    min_thresh_raw = settings_map.get("MIN_SALES_THRESHOLD")
+    if min_thresh_raw is not None and str(min_thresh_raw).strip() != "":
+        min_sales_threshold = float(str(min_thresh_raw).replace(",", "").strip())
+    else:
+        min_sales_threshold = DEFAULT_MIN_SALES_THRESHOLD
+
+    vat_div_raw = settings_map.get("VAT_DIVISOR")
+    vat_pct_raw = settings_map.get("VAT_PERCENT")
+    if vat_div_raw is not None and str(vat_div_raw).strip() != "":
+        vat_divisor = Decimal(str(vat_div_raw).strip())
+    elif vat_pct_raw is not None and str(vat_pct_raw).strip() != "":
+        vat_divisor = Decimal("1") + parse_discount_rate(vat_pct_raw)
+    else:
+        vat_divisor = VAT_DIVISOR
+
+    sap_series_raw = settings_map.get("SAP_SERIES")
+    sap_series = (
+        int(float(str(sap_series_raw).strip()))
+        if sap_series_raw is not None and str(sap_series_raw).strip() != ""
+        else SAP_SERIES
+    )
+
     return MasterConfig(
         rep_map=rep_map,
         brand_lookup=brand_lookup,
         master_source=source_desc,
         brand_discounts=brand_discounts,
+        default_discount_rate=default_discount_rate,
+        min_sales_threshold=min_sales_threshold,
+        cash_discount_rates=_parse_rate_tuple(settings_map.get("CASH_DISCOUNT_RATES"), DEFAULT_CASH_DISCOUNT_RATES),
+        excluded_customers=_parse_csv_tokens(settings_map.get("EXCLUDED_CUSTOMERS"), DEFAULT_EXCLUDED_CUSTOMERS),
+        excluded_reps=_parse_csv_tokens(settings_map.get("EXCLUDED_REPS"), DEFAULT_EXCLUDED_REPS),
+        vat_divisor=vat_divisor,
+        doc_type=_setting_str("DOC_TYPE", DOC_TYPE),
+        comments=_setting_str("COMMENTS", COMMENTS),
+        sap_series=sap_series,
+        warehouse_code=_setting_str("WAREHOUSE_CODE", WAREHOUSE_CODE),
+        tax_code=_setting_str("TAX_CODE", TAX_CODE),
+        costing_code_3=_setting_str("COSTING_CODE_3", COSTING_CODE_3),
+        costing_code_5=_setting_str("COSTING_CODE_5", COSTING_CODE_5),
+        num_at_card_tag=_setting_str("NUM_AT_CARD_TAG", NUM_AT_CARD_TAG),
+        has_settings_tab=has_settings_tab,
     )
 
 
@@ -593,18 +721,34 @@ def load_master_from_google_sheets(
     return build_master_config_from_tables(tables, source_desc)
 
 
+def fetch_report_rules(
+    sheet_id: str | None = None,
+    reauth: bool = False,
+) -> dict[str, Any]:
+    """Fetch per-brand Discount % ratios and calculation SETTINGS live from Google Sheets."""
+    _load_env_file()
+    resolved_id = extract_spreadsheet_id(sheet_id)
+    cfg = load_master_from_google_sheets(resolved_id, reauth=reauth)
+    return {
+        "brand_rates": {brand: float(rate) for brand, rate in cfg.brand_discounts.items()},
+        "default_discount_rate": float(cfg.default_discount_rate),
+        "min_sales_threshold": cfg.min_sales_threshold,
+        "cash_discount_rates": cfg.cash_discount_rates,
+        "excluded_customers": cfg.excluded_customers,
+        "excluded_reps": cfg.excluded_reps,
+        "vat_divisor": float(cfg.vat_divisor),
+        "has_settings_tab": cfg.has_settings_tab,
+        "source_desc": cfg.master_source,
+    }
+
+
 def fetch_brand_discount_rates(
     sheet_id: str | None = None,
     reauth: bool = False,
 ) -> tuple[dict[str, float], str]:
     """Fetch per-brand Discount % ratios (e.g. {'BI TVS': 0.10}) live from Google Sheets."""
-    _load_env_file()
-    resolved_id = extract_spreadsheet_id(sheet_id)
-    cfg = load_master_from_google_sheets(resolved_id, reauth=reauth)
-    return (
-        {brand: float(rate) for brand, rate in cfg.brand_discounts.items()},
-        cfg.master_source,
-    )
+    rules = fetch_report_rules(sheet_id=sheet_id, reauth=reauth)
+    return rules["brand_rates"], rules["source_desc"]
 
 
 def load_master_from_excel(master_path: Path) -> MasterConfig:
@@ -615,7 +759,7 @@ def load_master_from_excel(master_path: Path) -> MasterConfig:
     try:
         tables = {
             tab: [list(r) for r in wb[tab].iter_rows(values_only=True)]
-            for tab in MASTER_TABS
+            for tab in (*MASTER_TABS, *OPTIONAL_SETTINGS_TABS)
             if tab in wb.sheetnames
         }
         return build_master_config_from_tables(tables, f"Excel ({master_path})")
@@ -898,18 +1042,19 @@ def _build_orin_row(
     num_at_card: str,
     slp_code: int,
     docnum: int,
+    master_config: MasterConfig,
 ) -> list[Any]:
     row: list[Any] = [None] * len(ORIN_HEADERS_R1)
     row[ORIN_IDX["DocNum"]] = seq_num
-    row[ORIN_IDX["DocType"]] = DOC_TYPE
+    row[ORIN_IDX["DocType"]] = master_config.doc_type
     row[ORIN_IDX["DocDate"]] = posting_date
     row[ORIN_IDX["DocDueDate"]] = posting_date
     row[ORIN_IDX["CardCode"]] = cus_code
     row[ORIN_IDX["NumAtCard"]] = num_at_card
-    row[ORIN_IDX["Comments"]] = COMMENTS
-    row[ORIN_IDX["JournalMemo"]] = COMMENTS
+    row[ORIN_IDX["Comments"]] = master_config.comments
+    row[ORIN_IDX["JournalMemo"]] = master_config.comments
     row[ORIN_IDX["SalesPersonCode"]] = slp_code
-    row[ORIN_IDX["Series"]] = SAP_SERIES
+    row[ORIN_IDX["Series"]] = master_config.sap_series
     row[ORIN_IDX["TaxDate"]] = posting_date
     row[ORIN_IDX["U_DSL_ORDR_01"]] = cus_code
     row[ORIN_IDX["U_DSL_ORIN_01"]] = docnum
@@ -923,6 +1068,7 @@ def _build_rin1_row(
     costing_code_1: str,
     rep: str,
     costing_code_4: str,
+    master_config: MasterConfig,
 ) -> list[Any]:
     row: list[Any] = [None] * len(RIN1_HEADERS_R1)
     row[RIN1_IDX["ParentKey"]] = seq_num
@@ -930,14 +1076,14 @@ def _build_rin1_row(
     row[RIN1_IDX["ItemCode"]] = item_code
     row[RIN1_IDX["Quantity"]] = 1
     row[RIN1_IDX["DiscountPercent"]] = 0
-    row[RIN1_IDX["WarehouseCode"]] = WAREHOUSE_CODE
-    row[RIN1_IDX["TaxCode"]] = TAX_CODE
+    row[RIN1_IDX["WarehouseCode"]] = master_config.warehouse_code
+    row[RIN1_IDX["TaxCode"]] = master_config.tax_code
     row[RIN1_IDX["UnitPrice"]] = float(wo_rounded)
     row[RIN1_IDX["COGSCostingCode"]] = costing_code_1
     row[RIN1_IDX["COGSCostingCode2"]] = rep
-    row[RIN1_IDX["COGSCostingCode3"]] = COSTING_CODE_3
+    row[RIN1_IDX["COGSCostingCode3"]] = master_config.costing_code_3
     row[RIN1_IDX["COGSCostingCode4"]] = costing_code_4
-    row[RIN1_IDX["COGSCostingCode5"]] = COSTING_CODE_5
+    row[RIN1_IDX["COGSCostingCode5"]] = master_config.costing_code_5
     return row
 
 
@@ -956,7 +1102,7 @@ def build_dtw_records(
         key=lambda r: (r.cus_name, r.docnum, r.brand),
     )
 
-    month_suffix = f"  {NUM_AT_CARD_TAG} {month_label.upper()}"
+    month_suffix = f"  {master_config.num_at_card_tag} {month_label.upper()}"
     records: list[ConvertedRecord] = []
 
     for seq_num, src in enumerate(sorted_rows, start=1):
@@ -986,7 +1132,7 @@ def build_dtw_records(
         doc_pct_text = f"{src.docnum} {pct_str}"
         num_at_card = f"{doc_pct_text}{month_suffix}"
 
-        wo_raw = effective_add_value / VAT_DIVISOR
+        wo_raw = effective_add_value / master_config.vat_divisor
         wo_rounded = round_half_up(wo_raw, 2)
 
         orin_row = _build_orin_row(
@@ -996,6 +1142,7 @@ def build_dtw_records(
             num_at_card=num_at_card,
             slp_code=slp_code,
             docnum=src.docnum,
+            master_config=master_config,
         )
         rin1_row = _build_rin1_row(
             seq_num=seq_num,
@@ -1004,6 +1151,7 @@ def build_dtw_records(
             costing_code_1=costing_code_1,
             rep=src.rep,
             costing_code_4=costing_code_4,
+            master_config=master_config,
         )
 
         records.append(
@@ -1306,6 +1454,9 @@ def _build_summary_dict(
         "embedded": embedded,
         "master_source": master_config.master_source,
         "brand_discounts_from_sheet": len(master_config.brand_discounts),
+        "has_settings_tab": master_config.has_settings_tab,
+        "default_discount_pct": float(master_config.default_discount_rate),
+        "vat_divisor": float(master_config.vat_divisor),
         "supplemented_reps": supplemented_reps,
         "month_label": month_label,
         "posting_date": posting_date,
@@ -1490,6 +1641,11 @@ def main() -> int:
         print(f"Active Brand Keys: {len(cfg.brand_lookup)}")
         print(f"Discount % Keys  : {len(cfg.brand_discounts)}"
               + (" (none set yet — add 'Discount %' column to BRAND_MASTER)" if not cfg.brand_discounts else ""))
+        print(f"SETTINGS Tab     : {'Loaded' if cfg.has_settings_tab else 'Not found (using safe defaults)'}")
+        print(f"  Default %      : {cfg.default_discount_rate * Decimal('100'):g}% | Min Threshold: {cfg.min_sales_threshold:,.0f}")
+        print(f"  Cash Disc Tiers: {cfg.cash_discount_rates} | VAT Divisor: {cfg.vat_divisor}")
+        print(f"  Excluded Custs : {', '.join(cfg.excluded_customers) or '(none)'}")
+        print(f"  Excluded Reps  : {', '.join(cfg.excluded_reps) or '(none)'}")
         print("=" * 68)
         return 0
 
