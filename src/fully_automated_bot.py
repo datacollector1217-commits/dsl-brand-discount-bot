@@ -172,9 +172,11 @@ def _load_google_report_rules():
         )
     if rules.get("has_excluded_customers_tab"):
         log(f"Loaded {len(rules['excluded_customers'])} active EXCLUDED_CUSTOMERS from {source_desc}.")
-    if rules["has_settings_tab"]:
+    if rules.get("has_excluded_spo_tab"):
+        log(f"Loaded {len(rules['excluded_reps'])} active EXCLUDED_SPO from {source_desc}: {rules['excluded_reps']}.")
+    if rules["has_settings_tab"] or rules.get("has_sap_settings_tab"):
         log(
-            f"Loaded calculation SETTINGS from {source_desc}: "
+            f"Loaded SETTINGS/SAP_SETTINGS from {source_desc}: "
             f"Default={default_pct*100:g}%, MinSales={rules['min_sales_threshold']:,.0f}, "
             f"CashDisc={rules['cash_discount_rates']}, ExclCust={len(rules['excluded_customers'])}, "
             f"ExclReps={rules['excluded_reps']}"
