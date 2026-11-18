@@ -20,7 +20,7 @@ pip install -r requirements.txt
 
 ### Automated Execution (Current Pipeline)
 Simply **double-click `run_all.bat`** (or run `python src/fully_automated_bot.py` from the project root). This executes all stages automatically in one run:
-1. **Selenium Portal Downloader**: Fetches the previous month's Sales and Credit Notes spreadsheets into `.tmp_work/`.
+1. **Selenium Portal Downloader**: Fetches the current month's Sales and Credit Notes spreadsheets into `.tmp_work/`.
 2. **Sales Discount Report (Level 1)**: Processes raw sales details using dynamic per-brand `Discount %` loaded from Google Sheets `BRAND_MASTER` (defaulting missing brands to `10%`).
 3. **Credit Notes Processing (Level 2 Part 1)**: Filters ESR rows and computes return lookup totals.
 4. **Returns & GRN Application (Level 2 Part 2)**: Applies deductions, moves full returns to `FULL GRN`, builds `ADD DIS`, and writes the workbook to `reports\EKWAY - BRANDWISE DISCOUNT REPORT - <MONTH YEAR>.xlsx`.
@@ -268,10 +268,10 @@ python src/fully_automated_bot.py
 
 ## 📊 Process Details & Logic
 
-### 1. Dynamic Date Calculation (Previous Month)
-*   The script dynamically calculates the start and end dates of the **previous month** relative to the execution run date.
-    *   *Example:* If run on June 20, 2026, the script automatically selects the date range `01/05/26` to `31/05/26`.
-*   This handles month and year rollovers (e.g. running in January will fetch December of the previous year) seamlessly.
+### 1. Dynamic Date Calculation (Current Month)
+*   The script dynamically calculates the start and end dates of the **current month** relative to the execution run date (with optional `--month` / `--year` CLI overrides).
+    *   *Example:* If run on November 18, 2026, the script automatically selects the date range `01/11/26` to `30/11/26`.
+*   This handles varying month lengths (28/29/30/31 days) and December/January year boundaries seamlessly.
 
 ### 2. Department Filtering (Ekway Only)
 *   The script is configured to process **Ekway only** (DSL - Auto Parts and GC Roche have been completely removed).

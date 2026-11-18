@@ -86,37 +86,36 @@ DEPARTMENTS = [
     {"name": "Ekway", "tag": "EKWAY", "value": "Ekway"}
 ]
 
-# Calculate start and end dates (support command line arguments for specific month/year)
-today = dt.now()
-first_day_this_month = today.replace(day=1)
-last_day_prev_month = first_day_this_month - timedelta(days=1)
-first_day_prev_month = last_day_prev_month.replace(day=1)
+def _resolve_report_date_range(argv=None, now=None):
+    """Return (start_date, end_date, period_start_dt) for the target month (current month by default)."""
+    args = sys.argv if argv is None else argv
+    ref = dt.now() if now is None else now
 
-target_month = None
-target_year = None
-for i, arg in enumerate(sys.argv):
-    if arg in ["--month", "-m"] and i + 1 < len(sys.argv):
-        try:
-            target_month = int(sys.argv[i + 1])
-        except ValueError:
-            pass
-    elif arg in ["--year", "-y"] and i + 1 < len(sys.argv):
-        try:
-            target_year = int(sys.argv[i + 1])
-        except ValueError:
-            pass
+    target_month = None
+    target_year = None
+    for i, arg in enumerate(args):
+        if arg in ["--month", "-m"] and i + 1 < len(args):
+            try:
+                target_month = int(args[i + 1])
+            except ValueError:
+                pass
+        elif arg in ["--year", "-y"] and i + 1 < len(args):
+            try:
+                target_year = int(args[i + 1])
+            except ValueError:
+                pass
 
-if target_month is not None:
-    year = target_year if target_year is not None else today.year
-    first_day_prev_month = dt(year, target_month, 1)
-    if target_month == 12:
-        first_day_next_month = dt(year + 1, 1, 1)
-    else:
-        first_day_next_month = dt(year, target_month + 1, 1)
-    last_day_prev_month = first_day_next_month - timedelta(days=1)
+    year = target_year if target_year is not None else ref.year
+    month = target_month if target_month is not None else ref.month
 
-START_DATE = first_day_prev_month.strftime("%d/%m/%y")
-END_DATE = last_day_prev_month.strftime("%d/%m/%y")
+    first_day = dt(year, month, 1)
+    first_day_next = dt(year + 1, 1, 1) if month == 12 else dt(year, month + 1, 1)
+    last_day = first_day_next - timedelta(days=1)
+    return first_day.strftime("%d/%m/%y"), last_day.strftime("%d/%m/%y"), first_day
+
+
+# Calculate start and end dates (current month by default; override via --month / --year)
+START_DATE, END_DATE, _REPORT_PERIOD_START = _resolve_report_date_range()
 
 # Resolve workspace paths cleanly from src/ parent (project root)
 WORK_DIR = os.path.join(BASE_DIR, ".tmp_work")
@@ -344,7 +343,7 @@ def run_downloader(headless=True):
 
     driver = None
     try:
-        log(f" Starting Downloader (Headless={headless})...")
+        log(f" Starting Downloader (Headless={headless}, Period={START_DATE} to {END_DATE})...")
         service = Service(ChromeDriverManager().install())
         driver = webdriver.Chrome(service=service, options=chrome_options)
         driver.maximize_window()
@@ -618,7 +617,7 @@ def run_sales_processing(input_file, output_file, rules=None):
         month_year_str = first_date.strftime("%B %Y").upper()
         log(f"Dynamic report period: {month_year_str}")
     else:
-        month_year_str = "MAY 2026"
+        month_year_str = _REPORT_PERIOD_START.strftime("%B %Y").upper()
     
     try:
         wb = openpyxl.load_workbook(input_file)
