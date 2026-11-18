@@ -624,7 +624,10 @@ def run_sales_processing(input_file, output_file, rules=None):
     except PermissionError:
         log(f"Error: Permission denied when loading '{input_file}' with openpyxl.")
         return False
-        
+
+    import convert_to_sap_dtw
+    convert_to_sap_dtw.disable_workbook_wrap_text(wb)
+
     src_sheet = wb["Ekway Sales Details"]
     
     log("Caching source sheet rows in memory...")

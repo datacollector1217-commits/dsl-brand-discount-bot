@@ -26,12 +26,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
 import openpyxl
 import requests
 from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils.indexed_list import IndexedList
 
 # ---------------------------------------------------------------------------
 # Google Sheets API config & fixed SAP Business One constants
@@ -1265,6 +1267,34 @@ def _percent_excel_format(rate: Decimal) -> str:
     return "0.0%"
 
 
+def _strip_wrap_text(alignment: Alignment | None) -> Alignment | None:
+    """Return a copy of Alignment with wrap_text cleared (preserving all other attributes)."""
+    if not alignment or not alignment.wrap_text:
+        return alignment
+    return Alignment(
+        horizontal=alignment.horizontal,
+        vertical=alignment.vertical,
+        textRotation=alignment.textRotation,
+        wrapText=None,
+        shrinkToFit=alignment.shrinkToFit,
+        indent=alignment.indent,
+        relativeIndent=alignment.relativeIndent,
+        justifyLastLine=alignment.justifyLastLine,
+        readingOrder=alignment.readingOrder,
+    )
+
+
+def disable_workbook_wrap_text(wb: openpyxl.Workbook) -> None:
+    """Clear inherited wrapText=1 from workbook named styles and alignment table (e.g. APEX exports)."""
+    for named_style in getattr(wb, "_named_styles", ()):
+        if getattr(named_style, "alignment", None) and named_style.alignment.wrap_text:
+            named_style.alignment = _strip_wrap_text(named_style.alignment)
+
+    alignments = getattr(wb, "_alignments", None)
+    if alignments is not None:
+        wb._alignments = IndexedList(_strip_wrap_text(al) for al in alignments)
+
+
 def _write_working_sheet(
     ws: openpyxl.worksheet.worksheet.Worksheet,
     records: list[ConvertedRecord],
@@ -1283,6 +1313,9 @@ def _write_working_sheet(
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center")
+
+    min_widths = [12, 34, 11, 10, 14, 24, 34, 8, 9, 14, 14, 14, 14, 12, 11]
+    col_max_lens = [len(h) for h in headers]
 
     acct_fmt = '#,##0.00'
     for row_offset, rec in enumerate(records, start=2):
@@ -1307,12 +1340,17 @@ def _write_working_sheet(
             c = ws.cell(row=row_offset, column=col_idx, value=val)
             if col_idx == 4:
                 c.number_format = _percent_excel_format(rec.add_dis)
+                disp_len = len(format_discount_percent(rec.add_dis))
             elif col_idx in (10, 11, 12):
                 c.number_format = acct_fmt
+                disp_len = len(f"{val:,.2f}")
+            else:
+                disp_len = len(str(val)) if val is not None else 0
+            if disp_len > col_max_lens[col_idx - 1]:
+                col_max_lens[col_idx - 1] = disp_len
 
-    widths = [12, 34, 11, 10, 14, 24, 34, 8, 9, 14, 14, 14, 14, 12, 11]
-    for col_idx, w in enumerate(widths, start=1):
-        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = w
+    for col_idx, (min_w, max_len) in enumerate(zip(min_widths, col_max_lens), start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = max(min_w, max_len + 2)
     ws.freeze_panes = "A2"
 
 
@@ -1327,12 +1365,25 @@ def _write_dtw_sheet(
     """Populate SAP B1 DTW sheet (H or D) with 2 header rows and exact column alignment."""
     ws.append(list(headers_r1))
     ws.append(list(headers_r2))
+    col_max_lens = [
+        max(len(str(h1)), len(str(h2)))
+        for h1, h2 in zip_longest(headers_r1, headers_r2, fillvalue="")
+    ]
     for r_idx, row in enumerate(data_rows, start=3):
         ws.append(row)
         for c_idx in date_cols:
             ws.cell(row=r_idx, column=c_idx + 1).number_format = "yyyymmdd"
         for c_idx in text_cols:
             ws.cell(row=r_idx, column=c_idx + 1).number_format = "@"
+        for c_idx, val in enumerate(row):
+            if val is None or c_idx >= len(col_max_lens):
+                continue
+            val_len = 8 if c_idx in date_cols else len(str(val))
+            if val_len > col_max_lens[c_idx]:
+                col_max_lens[c_idx] = val_len
+
+    for c_idx, max_len in enumerate(col_max_lens, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = max(max_len + 2, 9)
 
 
 def _populate_dtw_sheets(
@@ -1341,6 +1392,8 @@ def _populate_dtw_sheets(
     insert_after: str | None = None,
 ) -> None:
     """Create (or replace) visible Sheet, H, D tabs positioned after ``insert_after``."""
+    disable_workbook_wrap_text(wb)
+
     for existing in (WORKING_SHEET_NAME, "Sheet1", "H", "D"):
         if existing in wb.sheetnames:
             del wb[existing]
