@@ -87,7 +87,7 @@ DEPARTMENTS = [
 ]
 
 def _resolve_report_date_range(argv=None, now=None):
-    """Return (start_date, end_date, period_start_dt) for the target month (current month by default)."""
+    """Return (start_date, end_date, period_start_dt) for the target month (previous month by default)."""
     args = sys.argv if argv is None else argv
     ref = dt.now() if now is None else now
 
@@ -105,8 +105,13 @@ def _resolve_report_date_range(argv=None, now=None):
             except ValueError:
                 pass
 
-    year = target_year if target_year is not None else ref.year
-    month = target_month if target_month is not None else ref.month
+    if target_month is not None:
+        year = target_year if target_year is not None else ref.year
+        month = target_month
+    else:
+        ref_year = target_year if target_year is not None else ref.year
+        prev_month_end = dt(ref_year, ref.month, 1) - timedelta(days=1)
+        year, month = prev_month_end.year, prev_month_end.month
 
     first_day = dt(year, month, 1)
     first_day_next = dt(year + 1, 1, 1) if month == 12 else dt(year, month + 1, 1)
@@ -114,7 +119,7 @@ def _resolve_report_date_range(argv=None, now=None):
     return first_day.strftime("%d/%m/%y"), last_day.strftime("%d/%m/%y"), first_day
 
 
-# Calculate start and end dates (current month by default; override via --month / --year)
+# Calculate start and end dates (previous month by default; override via --month / --year)
 START_DATE, END_DATE, _REPORT_PERIOD_START = _resolve_report_date_range()
 
 # Resolve workspace paths cleanly from src/ parent (project root)

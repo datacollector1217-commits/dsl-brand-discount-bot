@@ -65,7 +65,7 @@ driver.get("https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login")
 
 ### Step 3: Navigating and Downloading Sales Details Raw Report
 *   **User Action**: None (Automated).
-*   **System Action**: Navigates to the "Invoice Wise Sales Details" report page. Selects department `Ekway`, sets the start/end dates to the current month (1st to last day) dynamically, and downloads `EKWAY_Sales_Raw.xlsx`.
+*   **System Action**: Navigates to the "Invoice Wise Sales Details" report page. Selects department `Ekway`, sets the start/end dates to the previous month dynamically, and downloads `EKWAY_Sales_Raw.xlsx`.
 
 **Screenshots**:
 

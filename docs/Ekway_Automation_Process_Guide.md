@@ -92,7 +92,7 @@ When `run_all.bat` is executed, [src/fully_automated_bot.py](../src/fully_automa
 ### Stage 1: Web Data Extraction (Selenium Downloader)
 1. Launches a hidden, headless Chrome browser instance.
 2. Logs into the DSL MIS Portal (`oreport.dslreports.lk:8443`).
-3. Dynamically calculates the **current month's date range** (e.g., if run in November 2026, it automatically selects `01/11/26` to `30/11/26`; optional `--month` / `--year` CLI overrides are supported).
+3. Dynamically calculates the **previous month's date range** (e.g., if run in June, it automatically selects `01/05/26` to `31/05/26`; optional `--month` / `--year` CLI overrides are supported).
 4. Navigates to the **Invoice Wise Sales Details** report, selects the **Ekway** department, filters by date, and downloads the raw sales spreadsheet as `EKWAY_Sales_Raw.xlsx`.
 5. Navigates to the **Credit Notes Detail Report - Dealer-Wise**, applies the same filters, and downloads the raw credit notes spreadsheet as `EKWAY_Credit_Notes_Raw.xlsx`.
 6. Places the downloads and intermediate copies inside a scratch work directory (`.tmp_work/Temp_Downloads`, `.tmp_work/Sales_Raw_Data`) that is cleaned automatically after the report is built.
