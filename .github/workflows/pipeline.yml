@@ -39,6 +39,7 @@ jobs:
           SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
           FINANCE_DIRECTOR_EMAIL: ${{ secrets.FINANCE_DIRECTOR_EMAIL }}
           FINANCE_MANAGER_EMAIL: ${{ secrets.FINANCE_MANAGER_EMAIL }}
+          CREDIT_CONTROL_EMAIL: ${{ secrets.CREDIT_CONTROL_EMAIL }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
         run: |

@@ -72,6 +72,7 @@ COORDINATOR_EMAIL = os.environ.get("COORDINATOR_EMAIL")
 SALES_MANAGER_EMAIL = os.environ.get("SALES_MANAGER_EMAIL")
 FINANCE_DIRECTOR_EMAIL = os.environ.get("FINANCE_DIRECTOR_EMAIL")
 FINANCE_MANAGER_EMAIL = os.environ.get("FINANCE_MANAGER_EMAIL")
+CREDIT_CONTROL_EMAIL = os.environ.get("CREDIT_CONTROL_EMAIL")
 EMAIL_METHOD = os.environ.get("EMAIL_METHOD", "smtp")
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 try:
@@ -88,41 +89,37 @@ DEPARTMENTS = [
     {"name": "Ekway", "tag": "EKWAY", "value": "Ekway"}
 ]
 
-def _resolve_report_date_range(argv=None, now=None):
-    """Return (start_date, end_date, period_start_dt) for the target month (previous month by default)."""
-    args = sys.argv if argv is None else argv
-    ref = dt.now() if now is None else now
+# Calculate start and end dates (support command line arguments for specific month/year)
+today = dt.now()
+first_day_this_month = today.replace(day=1)
+last_day_prev_month = first_day_this_month - timedelta(days=1)
+first_day_prev_month = last_day_prev_month.replace(day=1)
 
-    target_month = None
-    target_year = None
-    for i, arg in enumerate(args):
-        if arg in ["--month", "-m"] and i + 1 < len(args):
-            try:
-                target_month = int(args[i + 1])
-            except ValueError:
-                pass
-        elif arg in ["--year", "-y"] and i + 1 < len(args):
-            try:
-                target_year = int(args[i + 1])
-            except ValueError:
-                pass
+target_month = None
+target_year = None
+for i, arg in enumerate(sys.argv):
+    if arg in ["--month", "-m"] and i + 1 < len(sys.argv):
+        try:
+            target_month = int(sys.argv[i + 1])
+        except ValueError:
+            pass
+    elif arg in ["--year", "-y"] and i + 1 < len(sys.argv):
+        try:
+            target_year = int(sys.argv[i + 1])
+        except ValueError:
+            pass
 
-    if target_month is not None:
-        year = target_year if target_year is not None else ref.year
-        month = target_month
+if target_month is not None:
+    year = target_year if target_year is not None else today.year
+    first_day_prev_month = dt(year, target_month, 1)
+    if target_month == 12:
+        first_day_next_month = dt(year + 1, 1, 1)
     else:
-        ref_year = target_year if target_year is not None else ref.year
-        prev_month_end = dt(ref_year, ref.month, 1) - timedelta(days=1)
-        year, month = prev_month_end.year, prev_month_end.month
+        first_day_next_month = dt(year, target_month + 1, 1)
+    last_day_prev_month = first_day_next_month - timedelta(days=1)
 
-    first_day = dt(year, month, 1)
-    first_day_next = dt(year + 1, 1, 1) if month == 12 else dt(year, month + 1, 1)
-    last_day = first_day_next - timedelta(days=1)
-    return first_day.strftime("%d/%m/%y"), last_day.strftime("%d/%m/%y"), first_day
-
-
-# Calculate start and end dates (previous month by default; override via --month / --year)
-START_DATE, END_DATE, _REPORT_PERIOD_START = _resolve_report_date_range()
+START_DATE = first_day_prev_month.strftime("%d/%m/%y")
+END_DATE = last_day_prev_month.strftime("%d/%m/%y")
 
 # Resolve workspace paths cleanly from src/ parent (project root)
 WORK_DIR = os.path.join(BASE_DIR, ".tmp_work")
@@ -350,7 +347,7 @@ def run_downloader(headless=True):
 
     driver = None
     try:
-        log(f" Starting Downloader (Headless={headless}, Period={START_DATE} to {END_DATE})...")
+        log(f" Starting Downloader (Headless={headless})...")
         service = Service(ChromeDriverManager().install())
         driver = webdriver.Chrome(service=service, options=chrome_options)
         driver.maximize_window()
@@ -624,17 +621,14 @@ def run_sales_processing(input_file, output_file, rules=None):
         month_year_str = first_date.strftime("%B %Y").upper()
         log(f"Dynamic report period: {month_year_str}")
     else:
-        month_year_str = _REPORT_PERIOD_START.strftime("%B %Y").upper()
+        month_year_str = "MAY 2026"
     
     try:
         wb = openpyxl.load_workbook(input_file)
     except PermissionError:
         log(f"Error: Permission denied when loading '{input_file}' with openpyxl.")
         return False
-
-    import convert_to_sap_dtw
-    convert_to_sap_dtw.disable_workbook_wrap_text(wb)
-
+        
     src_sheet = wb["Ekway Sales Details"]
     
     log("Caching source sheet rows in memory...")
@@ -1932,7 +1926,9 @@ def _get_email_recipients():
     to_recipients = _split_unique_emails(
         SALES_MANAGER_EMAIL, FINANCE_MANAGER_EMAIL, FINANCE_DIRECTOR_EMAIL
     )
-    cc_recipients = _split_unique_emails(COORDINATOR_EMAIL, exclude=to_recipients)
+    cc_recipients = _split_unique_emails(
+        COORDINATOR_EMAIL, CREDIT_CONTROL_EMAIL, exclude=to_recipients
+    )
     if not to_recipients and cc_recipients:
         to_recipients, cc_recipients = cc_recipients, []
     return to_recipients, cc_recipients
