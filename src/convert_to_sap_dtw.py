@@ -39,46 +39,45 @@ from openpyxl.utils.indexed_list import IndexedList
 # Google Sheets API config & fixed SAP Business One constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_GOOGLE_SPREADSHEET_ID = "1c0X36lEbGf8_0FLM3c37cKX-wgrRTeUasUwoYu9ED0w"
+DEFAULT_GOOGLE_SPREADSHEET_ID = "19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc"
 SHEETS_READONLY_SCOPE = ("https://www.googleapis.com/auth/spreadsheets.readonly",)
 MASTER_TABS: tuple[str, ...] = (
     "SPO_CODES",
     "BRAND_MASTER",
-)
-OPTIONAL_SETTINGS_TABS: tuple[str, ...] = (
-    "SETTINGS",
-    "SAP_SETTINGS",
     "EXCLUDED_CUSTOMERS",
     "EXCLUDED_SPO",
+    "SETTINGS",
+    "SAP_SETTINGS",
 )
+OPTIONAL_SETTINGS_TABS: tuple[str, ...] = ()
 WORKING_SHEET_NAME = "Sheet"
 
-# Offline/fallback calculation & SAP B1 DTW defaults (overridden live by Google Sheet SETTINGS tab)
-DEFAULT_ADD_DIS = Decimal("0.10")
-DEFAULT_MIN_SALES_THRESHOLD = 100000.0
-DEFAULT_CASH_DISCOUNT_RATES: tuple[float, ...] = (5.0, 7.5)
-DEFAULT_EXCLUDED_CUSTOMERS: tuple[str, ...] = ("ELCA10008", "ELCA11384", "ELCA11386", "ELCA11404")
-DEFAULT_EXCLUDED_REPS: tuple[str, ...] = ("E31",)
-
-VAT_DIVISOR = Decimal("1.18")
-DOC_TYPE = "dDocument_Items"
-COMMENTS = "CREDIT NOTE - ADDITIONAL DISCOUNTS"
-SAP_SERIES = 5
-WAREHOUSE_CODE = "F01"
-TAX_CODE = "VAT18"
-COSTING_CODE_3 = "D03"
-COSTING_CODE_5 = "F01"
-NUM_AT_CARD_TAG = "ADD BRAND WISE"
-CUS_OLD_PREFIX = "ELCA"
-CUS_NEW_PREFIX = "ELA"
-
-SOURCE_SHEETS: tuple[tuple[str, str | None], ...] = (
-    ("BI TVS", "BI TVS"),
-    ("3BS", None),  # Brand per row comes from column 'BRAND' (DANA, SVL, SVL CLUTCH)
-    ("WABCO", "WABCO"),
+# Forbidden fallback keys — if any of these are populated in SETTINGS / SAP_SETTINGS, abort immediately.
+FORBIDDEN_FALLBACK_KEYS: tuple[str, ...] = (
+    "WAREHOUSE_CODE",
+    "COSTING_CODE_5",
+    "DEFAULT_DISCOUNT_PCT",
+    "MIN_SALES_THRESHOLD",
 )
 
-# Exact SAP B1 DTW two-row template headers from REEF_001.xlsx (213 cols for ORIN, 171 for RIN1)
+# All SAP B1 DTW settings, brand groups, sections, thresholds, discounts, warehouses,
+# and exclusions are loaded strictly live from Google Sheets (zero hardcoded defaults/fallbacks).
+
+NON_DETAIL_SHEETS: frozenset[str] = frozenset({
+    "DSL Sales Details - Spares",
+    "Ekway Sales Details",
+    "COPY",
+    "CN",
+    "NON ARCH",
+    "FULL GRN",
+    "ADD DIS",
+    "Sheet",
+    "Sheet1",
+    "H",
+    "D",
+})
+
+# Exact SAP B1 DTW two-row template headers from REEF_006.xlsx (218 cols for ORIN, 171 for RIN1)
 ORIN_HEADERS_R1: tuple[str, ...] = (
     "DocNum", "DocEntry", "DocType", "HandWritten", "Printed", "DocDate", "DocDueDate",
     "CardCode", "CardName", "Address", "NumAtCard", "DocTotal", "AttachmentEntry",
@@ -128,7 +127,8 @@ ORIN_HEADERS_R1: tuple[str, ...] = (
     "U_DSL_ORDN_02", "U_DSL_ORDN_03", "U_DSL_ORDN_04", "U_DSL_OPRQ_01", "U_DSL_OPRQ_02",
     "U_DSL_OPRQ_03", "U_DSL_ORDR_01", "U_DSL_OINV_02", "U_DSL_OINV_03", "U_DSL_ORDR_02",
     "U_DSL_ORDR_03", "U_DSL_ORDR_04", "U_DSL_ORIN_01", "U_DSL_OPOR_01", "U_DSL_OPOR_02",
-    "U_DSL_OPOR_03",
+    "U_DSL_OPOR_03", "U_DSL_OINV_04", "U_DSL_OINV_05", "U_DSL_OINV_06", "U_DSL_OINV_07",
+    "U_DSL_OINV_08",
 )
 
 ORIN_HEADERS_R2: tuple[str, ...] = (
@@ -165,6 +165,7 @@ ORIN_HEADERS_R2: tuple[str, ...] = (
     "DANFELgTxt", "IndFinal", "DataVers", "LPgFolioN", "U_DSL_ORDN_01", "U_DSL_ORDN_02",
     "U_DSL_ORDN_03", "U_DSL_ORDN_04", "U_DSL_OPRQ_01", "U_DSL_OPRQ_02", "U_DSL_OPRQ_03",
     "U_DSL_ORDR_01", "U_DSL_OINV_02", "U_DSL_OINV_03", "U_DSL_ORDR_02", "U_DSL_ORDR_03",
+    "U_DSL_ORDR_04", "U_DSL_ORIN_01", "U_DSL_OPOR_01", "U_DSL_OPOR_02", "U_DSL_OPOR_03",
 )
 
 RIN1_HEADERS_R1: tuple[str, ...] = (
@@ -288,30 +289,34 @@ class ConvertedRecord:
 
 @dataclass(frozen=True)
 class MasterConfig:
-    """Dynamic Brand, SPO, and calculation settings loaded live from Google Sheets API."""
+    """Dynamic Brand, SPO, and SAP B1 settings loaded strictly live from Google Sheets."""
 
     rep_map: dict[str, int]
     brand_lookup: dict[str, tuple[str, str]]
     master_source: str
-    brand_discounts: dict[str, Decimal] = field(default_factory=dict)
-    default_discount_rate: Decimal = DEFAULT_ADD_DIS
-    min_sales_threshold: float = DEFAULT_MIN_SALES_THRESHOLD
-    cash_discount_rates: tuple[float, ...] = DEFAULT_CASH_DISCOUNT_RATES
-    excluded_customers: tuple[str, ...] = DEFAULT_EXCLUDED_CUSTOMERS
-    excluded_reps: tuple[str, ...] = DEFAULT_EXCLUDED_REPS
-    vat_divisor: Decimal = VAT_DIVISOR
-    doc_type: str = DOC_TYPE
-    comments: str = COMMENTS
-    sap_series: int = SAP_SERIES
-    warehouse_code: str = WAREHOUSE_CODE
-    tax_code: str = TAX_CODE
-    costing_code_3: str = COSTING_CODE_3
-    costing_code_5: str = COSTING_CODE_5
-    num_at_card_tag: str = NUM_AT_CARD_TAG
-    has_settings_tab: bool = False
-    has_sap_settings_tab: bool = False
-    has_excluded_customers_tab: bool = False
-    has_excluded_spo_tab: bool = False
+    brand_discounts: dict[str, Decimal]
+    brand_thresholds: dict[str, float]
+    brand_warehouses: dict[str, str]
+    report_brand_groups: tuple[tuple[str, tuple[str, ...]], ...]
+    multi_brand_groups: frozenset[str]
+    cash_discount_rates: tuple[float, ...]
+    excluded_customers: tuple[str, ...]
+    excluded_reps: tuple[str, ...]
+    excluded_customer_reasons: dict[str, str]
+    excluded_rep_reasons: dict[str, str]
+    vat_divisor: Decimal
+    doc_type: str
+    comments: str
+    sap_series: int
+    tax_code: str
+    costing_code_3: str
+    num_at_card_tag: str
+    warehouse_code: str = ""
+    costing_code_5: str = ""
+    has_settings_tab: bool = True
+    has_sap_settings_tab: bool = True
+    has_excluded_customers_tab: bool = True
+    has_excluded_spo_tab: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +562,21 @@ DISCOUNT_COLUMN_ALIASES: tuple[str, ...] = (
     "Discount",
 )
 
+THRESHOLD_COLUMN_ALIASES: tuple[str, ...] = (
+    "Min Sales Threshold",
+    "Min Threshold",
+    "Threshold",
+    "MIN_SALES_THRESHOLD",
+)
+
+WAREHOUSE_COLUMN_ALIASES: tuple[str, ...] = (
+    "Warehouse Code",
+    "WarehouseCode",
+    "WhsCode",
+    "Warehouse",
+    "W/H",
+)
+
 
 def parse_discount_rate(raw_val: Any) -> Decimal:
     """Parse percentage ('10%', '7.5%', 0.1, 10) into Decimal ratio (e.g. Decimal('0.10'))."""
@@ -579,10 +599,12 @@ def build_master_config_from_tables(
     tables: dict[str, list[list[Any]]] | dict[str, Any],
     source_desc: str,
 ) -> MasterConfig:
-    """Validate and parse SPO_CODES and BRAND_MASTER tables."""
-    missing_tabs = [tab for tab in MASTER_TABS if tab not in tables]
+    """Validate and parse all 6 required Google Sheets master tabs strictly with zero fallbacks."""
+    missing_tabs = [tab for tab in MASTER_TABS if tab not in tables or not tables[tab]]
     if missing_tabs:
-        raise ValueError(f"Master source '{source_desc}' missing required tab(s): {missing_tabs}")
+        raise ValueError(
+            f"Master source '{source_desc}' missing required tab(s): {missing_tabs} (fallbacks are disabled)."
+        )
 
     rep_map: dict[str, int] = {}
     for r in _extract_table_dicts(tables["SPO_CODES"], "SPO_CODES", ("Rep Code", "SlpCode")):
@@ -596,6 +618,12 @@ def build_master_config_from_tables(
 
     brand_lookup: dict[str, tuple[str, str]] = {}
     brand_discounts: dict[str, Decimal] = {}
+    brand_thresholds: dict[str, float] = {}
+    brand_warehouses: dict[str, str] = {}
+    group_raw_brands: dict[str, list[str]] = {}
+    canonical_count_by_group: dict[str, set[str]] = {}
+    alias_pairs_pending: list[tuple[str, tuple[str, str], Decimal | None, float | None, str | None]] = []
+
     for r in _extract_table_dicts(
         tables["BRAND_MASTER"], "BRAND_MASTER", ("Brand Name", "ItemCode", "Brand Costing Code")
     ):
@@ -618,71 +646,131 @@ def build_master_config_from_tables(
         if discount_rate is not None:
             brand_discounts[canonical_key] = discount_rate
 
+        thresh_raw = next(
+            (r[col] for col in THRESHOLD_COLUMN_ALIASES if col in r and r[col] is not None and str(r[col]).strip() != ""),
+            None,
+        )
+        thresh_val = float(str(thresh_raw).replace(",", "").strip()) if thresh_raw is not None else None
+        if thresh_val is not None:
+            brand_thresholds[canonical_key] = thresh_val
+
+        whs_raw = next(
+            (r[col] for col in WAREHOUSE_COLUMN_ALIASES if col in r and r[col] is not None and str(r[col]).strip() != ""),
+            None,
+        )
+        whs_val = str(whs_raw).strip().upper() if whs_raw is not None else None
+        if whs_val:
+            brand_warehouses[canonical_key] = whs_val
+
+        aliases_list: list[str] = []
         aliases_raw = r.get("Report Aliases")
         if aliases_raw:
             for alias in str(aliases_raw).split(","):
                 cleaned_alias = alias.strip().upper()
                 if cleaned_alias:
-                    brand_lookup[cleaned_alias] = pair
-                    if discount_rate is not None:
-                        brand_discounts[cleaned_alias] = discount_rate
+                    aliases_list.append(cleaned_alias)
+                    alias_pairs_pending.append((cleaned_alias, pair, discount_rate, thresh_val, whs_val))
+
+        # Any row with Discount % or Min Sales Threshold set is an active discount report brand (all 3 required).
+        if discount_rate is not None or thresh_val is not None:
+            missing_fields = []
+            if discount_rate is None:
+                missing_fields.append("Discount %")
+            if thresh_val is None:
+                missing_fields.append("Min Sales Threshold")
+            if not whs_val:
+                missing_fields.append("Warehouse Code")
+            if missing_fields:
+                raise ValueError(
+                    f"Active report brand '{canonical_key}' in BRAND_MASTER is missing required column(s): "
+                    f"{missing_fields} — process aborted (fallbacks are disabled)."
+                )
+            assert discount_rate is not None and thresh_val is not None and whs_val is not None
+            group_name = aliases_list[0] if aliases_list else canonical_key
+            brand_discounts.setdefault(group_name, discount_rate)
+            brand_thresholds.setdefault(group_name, thresh_val)
+            brand_warehouses.setdefault(group_name, whs_val)
+            canonical_count_by_group.setdefault(group_name, set()).add(canonical_key)
+            bucket = group_raw_brands.setdefault(group_name, [])
+            for candidate in [canonical_key, *aliases_list]:
+                if candidate not in bucket:
+                    bucket.append(candidate)
+
+    # Register aliases without overwriting any canonical Brand Name lookup (e.g. MERITOR vs MERITOR CLUTCH)
+    for cleaned_alias, pair, discount_rate, thresh_val, whs_val in alias_pairs_pending:
+        brand_lookup.setdefault(cleaned_alias, pair)
+        if discount_rate is not None:
+            brand_discounts.setdefault(cleaned_alias, discount_rate)
+        if thresh_val is not None:
+            brand_thresholds.setdefault(cleaned_alias, thresh_val)
+        if whs_val:
+            brand_warehouses.setdefault(cleaned_alias, whs_val)
+
     if not brand_lookup:
         raise ValueError(f"BRAND_MASTER in '{source_desc}' yielded no active Brand -> ItemCode rows.")
+    if not group_raw_brands:
+        raise ValueError(
+            f"BRAND_MASTER in '{source_desc}' has no brands configured with 'Discount %' & 'Min Sales Threshold' — process aborted."
+        )
+
+    report_brand_groups: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+        (g, tuple(group_raw_brands[g])) for g in sorted(group_raw_brands.keys())
+    )
+    multi_brand_groups = frozenset(
+        g for g, canonicals in canonical_count_by_group.items() if len(canonicals) > 1
+    )
 
     settings_map: dict[str, Any] = {}
-    has_settings_tab = False
-    has_sap_settings_tab = False
     for opt_tab in ("SAP_SETTINGS", "SETTINGS"):
-        if opt_tab not in tables or not tables[opt_tab]:
-            continue
-        if opt_tab == "SETTINGS":
-            has_settings_tab = True
-        else:
-            has_sap_settings_tab = True
         for row in _extract_table_dicts(tables[opt_tab], opt_tab, ("Setting Key", "Value")):
             raw_key = row.get("Setting Key")
             if raw_key is None or str(raw_key).strip() == "":
                 continue
             settings_map[str(raw_key).strip().upper()] = row.get("Value")
 
-    def _setting_str(key: str, fallback: str) -> str:
+    # Strict no-fallback check: abort immediately if ANY forbidden fallback key is populated
+    active_fallbacks = [
+        k for k in FORBIDDEN_FALLBACK_KEYS
+        if settings_map.get(k) is not None and str(settings_map.get(k)).strip() != ""
+    ]
+    if active_fallbacks:
+        raise ValueError(
+            f"Forbidden fallback key(s) set in Google Sheets SETTINGS/SAP_SETTINGS: {active_fallbacks} — "
+            "process aborted. Remove fallback keys and configure per-brand values in BRAND_MASTER."
+        )
+
+    def _require_setting_str(key: str) -> str:
         val = settings_map.get(key)
         if val is None or str(val).strip() == "":
-            return fallback
+            raise ValueError(
+                f"Required setting '{key}' is missing/blank in Google Sheets SETTINGS/SAP_SETTINGS "
+                "(fallbacks are disabled)."
+            )
         return str(val).strip()
 
-    def _parse_csv_tokens(raw_val: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    def _parse_required_rate_tuple(key: str) -> tuple[float, ...]:
+        raw_val = settings_map.get(key)
         if raw_val is None or str(raw_val).strip() == "":
-            return fallback
-        tokens = [t.strip().upper() for t in re.split(r"[,;\n]+", str(raw_val)) if t.strip()]
-        return tuple(tokens) if tokens else ()
-
-    def _parse_rate_tuple(raw_val: Any, fallback: tuple[float, ...]) -> tuple[float, ...]:
-        if raw_val is None or str(raw_val).strip() == "":
-            return fallback
+            raise ValueError(
+                f"Required setting '{key}' is missing/blank in Google Sheets SETTINGS "
+                "(set to 'NONE' to disable cash discount gross-up; fallbacks are disabled)."
+            )
+        if str(raw_val).strip().upper() in {"NONE", "OFF", "NO", "-"}:
+            return ()
         if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
             val = float(raw_val)
+            if val <= 0:
+                return ()
             return (val * 100.0 if 0 < val < 1 else val,)
         rates: list[float] = []
         for tok in re.split(r"[,;\n]+", str(raw_val)):
             cleaned = tok.strip().rstrip("%").strip()
             if not cleaned:
                 continue
-            rates.append(float(cleaned))
-        return tuple(rates) if rates else fallback
-
-    default_disc_raw = settings_map.get("DEFAULT_DISCOUNT_PCT")
-    default_discount_rate = (
-        parse_discount_rate(default_disc_raw)
-        if default_disc_raw is not None and str(default_disc_raw).strip() != ""
-        else DEFAULT_ADD_DIS
-    )
-
-    min_thresh_raw = settings_map.get("MIN_SALES_THRESHOLD")
-    if min_thresh_raw is not None and str(min_thresh_raw).strip() != "":
-        min_sales_threshold = float(str(min_thresh_raw).replace(",", "").strip())
-    else:
-        min_sales_threshold = DEFAULT_MIN_SALES_THRESHOLD
+            fval = float(cleaned)
+            if fval > 0:
+                rates.append(fval)
+        return tuple(rates)
 
     vat_div_raw = settings_map.get("VAT_DIVISOR")
     vat_pct_raw = settings_map.get("VAT_PERCENT")
@@ -691,22 +779,26 @@ def build_master_config_from_tables(
     elif vat_pct_raw is not None and str(vat_pct_raw).strip() != "":
         vat_divisor = Decimal("1") + parse_discount_rate(vat_pct_raw)
     else:
-        vat_divisor = VAT_DIVISOR
+        raise ValueError(
+            "Required setting 'VAT_PERCENT' (or 'VAT_DIVISOR') is missing/blank in SAP_SETTINGS (fallbacks disabled)."
+        )
 
-    sap_series_raw = settings_map.get("SAP_SERIES")
-    sap_series = (
-        int(float(str(sap_series_raw).strip()))
-        if sap_series_raw is not None and str(sap_series_raw).strip() != ""
-        else SAP_SERIES
-    )
+    sap_series = int(float(_require_setting_str("SAP_SERIES")))
+    doc_type = _require_setting_str("DOC_TYPE")
+    comments = _require_setting_str("COMMENTS")
+    tax_code = _require_setting_str("TAX_CODE")
+    costing_code_3 = _require_setting_str("COSTING_CODE_3")
+    num_at_card_tag = _require_setting_str("NUM_AT_CARD_TAG")
+    cash_discount_rates = _parse_required_rate_tuple("CASH_DISCOUNT_RATES")
 
     def _extract_code_list_from_tab(
         tab_name: str,
         col_candidates: tuple[str, ...],
-    ) -> tuple[tuple[str, ...] | None, bool]:
+        default_reason: str,
+    ) -> tuple[tuple[str, ...], dict[str, str]]:
         tab_rows = tables.get(tab_name)
         if not tab_rows:
-            return None, False
+            raise ValueError(f"Required tab '{tab_name}' missing in '{source_desc}' (fallbacks disabled).")
         header_idx_tab: int | None = None
         tab_header: list[str] = []
         for idx, row in enumerate(tab_rows[:5]):
@@ -721,7 +813,9 @@ def build_master_config_from_tables(
             )
         code_col_idx = next(i for i, h in enumerate(tab_header) if h in col_candidates)
         active_col_idx = next((i for i, h in enumerate(tab_header) if h == "Active"), None)
+        reason_col_idx = next((i for i, h in enumerate(tab_header) if h == "Reason"), None)
         extracted: list[str] = []
+        reasons: dict[str, str] = {}
         seen_codes: set[str] = set()
         for row in tab_rows[header_idx_tab + 1:]:
             if not row or all(v is None or str(v).strip() == "" for v in row):
@@ -734,27 +828,19 @@ def build_master_config_from_tables(
                 if not _is_active_flag(active_val):
                     continue
             cleaned_code = str(raw_code).strip().upper()
+            raw_reason = row[reason_col_idx] if (reason_col_idx is not None and reason_col_idx < len(row)) else None
+            reason_text = str(raw_reason).strip() if (raw_reason is not None and str(raw_reason).strip()) else default_reason
             if cleaned_code not in seen_codes:
                 seen_codes.add(cleaned_code)
                 extracted.append(cleaned_code)
-        return tuple(extracted), True
+                reasons[cleaned_code] = reason_text
+        return tuple(extracted), reasons
 
-    tab_excl_custs, has_excluded_customers_tab = _extract_code_list_from_tab(
-        "EXCLUDED_CUSTOMERS", ("Customer Code", "Cus.code", "CardCode", "CustomerCode")
+    excluded_customers, excluded_customer_reasons = _extract_code_list_from_tab(
+        "EXCLUDED_CUSTOMERS", ("Customer Code", "Cus.code", "CardCode", "CustomerCode"), "Excluded Customer"
     )
-    excluded_customers = (
-        tab_excl_custs
-        if has_excluded_customers_tab and tab_excl_custs is not None
-        else _parse_csv_tokens(settings_map.get("EXCLUDED_CUSTOMERS"), DEFAULT_EXCLUDED_CUSTOMERS)
-    )
-
-    tab_excl_reps, has_excluded_spo_tab = _extract_code_list_from_tab(
-        "EXCLUDED_SPO", ("Rep Code", "Rep", "SPO Code", "RepCode")
-    )
-    excluded_reps = (
-        tab_excl_reps
-        if has_excluded_spo_tab and tab_excl_reps is not None
-        else _parse_csv_tokens(settings_map.get("EXCLUDED_REPS"), DEFAULT_EXCLUDED_REPS)
+    excluded_reps, excluded_rep_reasons = _extract_code_list_from_tab(
+        "EXCLUDED_SPO", ("Rep Code", "Rep", "SPO Code", "RepCode"), "Excluded SPO"
     )
 
     return MasterConfig(
@@ -762,24 +848,28 @@ def build_master_config_from_tables(
         brand_lookup=brand_lookup,
         master_source=source_desc,
         brand_discounts=brand_discounts,
-        default_discount_rate=default_discount_rate,
-        min_sales_threshold=min_sales_threshold,
-        cash_discount_rates=_parse_rate_tuple(settings_map.get("CASH_DISCOUNT_RATES"), DEFAULT_CASH_DISCOUNT_RATES),
+        brand_thresholds=brand_thresholds,
+        brand_warehouses=brand_warehouses,
+        report_brand_groups=report_brand_groups,
+        multi_brand_groups=multi_brand_groups,
+        cash_discount_rates=cash_discount_rates,
         excluded_customers=excluded_customers,
         excluded_reps=excluded_reps,
+        excluded_customer_reasons=excluded_customer_reasons,
+        excluded_rep_reasons=excluded_rep_reasons,
         vat_divisor=vat_divisor,
-        doc_type=_setting_str("DOC_TYPE", DOC_TYPE),
-        comments=_setting_str("COMMENTS", COMMENTS),
+        doc_type=doc_type,
+        comments=comments,
         sap_series=sap_series,
-        warehouse_code=_setting_str("WAREHOUSE_CODE", WAREHOUSE_CODE),
-        tax_code=_setting_str("TAX_CODE", TAX_CODE),
-        costing_code_3=_setting_str("COSTING_CODE_3", COSTING_CODE_3),
-        costing_code_5=_setting_str("COSTING_CODE_5", COSTING_CODE_5),
-        num_at_card_tag=_setting_str("NUM_AT_CARD_TAG", NUM_AT_CARD_TAG),
-        has_settings_tab=has_settings_tab,
-        has_sap_settings_tab=has_sap_settings_tab,
-        has_excluded_customers_tab=has_excluded_customers_tab,
-        has_excluded_spo_tab=has_excluded_spo_tab,
+        warehouse_code="",
+        tax_code=tax_code,
+        costing_code_3=costing_code_3,
+        costing_code_5="",
+        num_at_card_tag=num_at_card_tag,
+        has_settings_tab=True,
+        has_sap_settings_tab=True,
+        has_excluded_customers_tab=True,
+        has_excluded_spo_tab=True,
     )
 
 
@@ -796,17 +886,21 @@ def fetch_report_rules(
     sheet_id: str | None = None,
     reauth: bool = False,
 ) -> dict[str, Any]:
-    """Fetch per-brand Discount %, exclusions, and settings live from Google Sheets."""
+    """Fetch all brand groups, discounts, thresholds, warehouses, exclusions, and SAP settings live from Google Sheets."""
     _load_env_file()
     resolved_id = extract_spreadsheet_id(sheet_id)
     cfg = load_master_from_google_sheets(resolved_id, reauth=reauth)
     return {
+        "brand_groups": [(g, list(brands)) for g, brands in cfg.report_brand_groups],
+        "multi_brand_groups": set(cfg.multi_brand_groups),
         "brand_rates": {brand: float(rate) for brand, rate in cfg.brand_discounts.items()},
-        "default_discount_rate": float(cfg.default_discount_rate),
-        "min_sales_threshold": cfg.min_sales_threshold,
+        "brand_thresholds": dict(cfg.brand_thresholds),
+        "brand_warehouses": dict(cfg.brand_warehouses),
         "cash_discount_rates": cfg.cash_discount_rates,
         "excluded_customers": cfg.excluded_customers,
         "excluded_reps": cfg.excluded_reps,
+        "excluded_customer_reasons": dict(cfg.excluded_customer_reasons),
+        "excluded_rep_reasons": dict(cfg.excluded_rep_reasons),
         "vat_divisor": float(cfg.vat_divisor),
         "has_settings_tab": cfg.has_settings_tab,
         "has_sap_settings_tab": cfg.has_sap_settings_tab,
@@ -870,10 +964,12 @@ def resolve_brand_master(raw_brand: str, master_config: MasterConfig) -> tuple[s
 
 
 def to_cost_center_customer(cus_code: str) -> str:
-    """Convert SAP BP CardCode ('ELCA10182') to Dimension-4 Cost Center ('ELA10182')."""
+    """Convert SAP BP CardCode ('DSCA13359') to Dimension-4 Cost Center ('DSA13359')."""
     cleaned = cus_code.strip().upper()
-    if CUS_OLD_PREFIX and cleaned.startswith(CUS_OLD_PREFIX):
-        return CUS_NEW_PREFIX + cleaned[len(CUS_OLD_PREFIX):]
+    if cleaned.startswith(("DSCA", "DSCE", "DSCT")):
+        return "DS" + cleaned[3:]
+    if cleaned.startswith("ELCA"):
+        return "ELA" + cleaned[4:]
     return cleaned
 
 
@@ -887,14 +983,19 @@ def detect_report_file(explicit_path: str | None) -> Path:
 
     candidates: list[Path] = []
     for folder in _search_dirs(Path.cwd(), PROJECT_ROOT / "reports", PROJECT_ROOT, SCRIPT_DIR):
-        for p in folder.glob("EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx"):
-            if p.name.startswith("~$"):
-                continue
-            candidates.append(p)
+        for pattern in (
+            "* - BRAND DISCOUNT REPORT - *.xlsx",
+            "DSL - BRANDWISE DISCOUNT REPORT - *.xlsx",
+            "EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx",
+        ):
+            for p in folder.glob(pattern):
+                if p.name.startswith("~$"):
+                    continue
+                candidates.append(p)
 
     if not candidates:
         raise FileNotFoundError(
-            "No 'EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx' file found in current directory or reports/. "
+            "No '* - BRAND DISCOUNT REPORT - *.xlsx' file found in current directory or reports/. "
             "Pass --input <path> explicitly."
         )
 
@@ -923,13 +1024,17 @@ def extract_report_month(wb: openpyxl.Workbook, workbook_path: Path) -> str:
         r"\b(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\b",
         re.IGNORECASE,
     )
-    for sheet_name, _ in SOURCE_SHEETS:
-        if sheet_name in wb.sheetnames:
-            title = wb[sheet_name].cell(1, 1).value
-            if isinstance(title, str):
-                match = month_pattern.search(title)
-                if match:
-                    return match.group(1).upper()
+    candidate_sheets = [
+        s for s in wb.sheetnames if s not in NON_DETAIL_SHEETS and not s.endswith(" SALE")
+    ]
+    if "ADD DIS" in wb.sheetnames:
+        candidate_sheets.append("ADD DIS")
+    for sheet_name in candidate_sheets:
+        title = wb[sheet_name].cell(1, 1).value
+        if isinstance(title, str):
+            match = month_pattern.search(title)
+            if match:
+                return match.group(1).upper()
 
     match = month_pattern.search(workbook_path.stem)
     if match:
@@ -941,23 +1046,27 @@ def extract_report_month(wb: openpyxl.Workbook, workbook_path: Path) -> str:
 
 
 def extract_report_rep_codes(wb: openpyxl.Workbook) -> dict[str, int]:
-    """Read Rep -> SPO Code hints from 'Ekway Sales Details' for diagnostics or optional fallback."""
+    """Read Rep -> SPO Code hints from raw sales details tab for diagnostics or optional fallback."""
     hints: dict[str, int] = {}
-    if "Ekway Sales Details" not in wb.sheetnames:
+    raw_sheet_name = next(
+        (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb.sheetnames),
+        None,
+    )
+    if not raw_sheet_name:
         return hints
 
-    ws = wb["Ekway Sales Details"]
+    ws = wb[raw_sheet_name]
     rows_iter = ws.iter_rows(values_only=True)
     try:
-        header = next(rows_iter)
+        header = [str(c).strip() if c is not None else "" for c in next(rows_iter)]
     except StopIteration:
         return hints
 
-    if not header or "Rep" not in header or "SPO Code" not in header:
+    rep_col = next((header.index(c) for c in ("Rep.", "Rep") if c in header), None)
+    spo_col = header.index("SPO Code") if "SPO Code" in header else None
+    if rep_col is None or spo_col is None:
         return hints
 
-    rep_col = header.index("Rep")
-    spo_col = header.index("SPO Code")
     for row in rows_iter:
         rep_val = row[rep_col]
         spo_val = row[spo_col]
@@ -975,8 +1084,10 @@ def build_rep_lookup(
     master_config: MasterConfig,
     allow_report_fallback: bool = False,
 ) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """Use live master SPO_CODES and collect 'Ekway Sales Details' hints."""
+    """Use live master SPO_CODES and optionally collect raw sales sheet hints when fallback is enabled."""
     rep_map = dict(master_config.rep_map)
+    if not allow_report_fallback and rep_map:
+        return rep_map, {}, {}
     hints = extract_report_rep_codes(wb)
     supplemented: dict[str, int] = {}
     if allow_report_fallback:
@@ -1005,6 +1116,7 @@ def _resolve_gross_amount(
     rf: tuple[Any, ...],
     rv: tuple[Any, ...],
     col: dict[str, int],
+    cash_discount_rates: tuple[float, ...] = (),
 ) -> Decimal | None:
     """Resolve GROSS AMNT numerically, evaluating uncached Excel formulas from INVOICE AMNT WITH VAT."""
     gross = _to_decimal(rv[col["GROSS AMNT"]]) or _to_decimal(rf[col["GROSS AMNT"]])
@@ -1025,7 +1137,8 @@ def _resolve_gross_amount(
         if raw_disc is not None:
             disc_pct = raw_disc
 
-    if disc_pct in (Decimal("5"), Decimal("7.5")):
+    cash_dec = {Decimal(str(r)) for r in cash_discount_rates}
+    if disc_pct in cash_dec:
         return inv_val / (Decimal("100") - disc_pct) * Decimal("100")
     return inv_val
 
@@ -1034,6 +1147,7 @@ def parse_brand_sheet(
     ws_formulas: openpyxl.worksheet.worksheet.Worksheet,
     ws_values: openpyxl.worksheet.worksheet.Worksheet | None,
     fixed_brand: str | None,
+    cash_discount_rates: tuple[float, ...] = (),
 ) -> list[DiscountSourceRow]:
     """Parse one brand detail sheet ('BI TVS', '3BS', 'WABCO') into DiscountSourceRows."""
     rows_f = list(ws_formulas.iter_rows(values_only=True))
@@ -1072,7 +1186,7 @@ def parse_brand_sheet(
             continue
 
         add_dis = _to_decimal(rv[col["ADD DIS"]]) or _to_decimal(rf[col["ADD DIS"]])
-        gross_amnt = _resolve_gross_amount(rf, rv, col)
+        gross_amnt = _resolve_gross_amount(rf, rv, col, cash_discount_rates=cash_discount_rates)
         add_value = _to_decimal(rv[col["ADD VALUE"]])
         if add_value is None:
             if gross_amnt is None or add_dis is None:
@@ -1143,21 +1257,27 @@ def _build_rin1_row(
     rep: str,
     costing_code_4: str,
     master_config: MasterConfig,
+    warehouse_code: str,
 ) -> list[Any]:
+    eff_whs = (warehouse_code or "").strip().upper()
+    if not eff_whs:
+        raise ValueError(
+            "Warehouse Code is required per brand from BRAND_MASTER (fallback warehouse codes are disabled)."
+        )
     row: list[Any] = [None] * len(RIN1_HEADERS_R1)
     row[RIN1_IDX["ParentKey"]] = seq_num
     row[RIN1_IDX["LineNum"]] = 0
     row[RIN1_IDX["ItemCode"]] = item_code
     row[RIN1_IDX["Quantity"]] = 1
     row[RIN1_IDX["DiscountPercent"]] = 0
-    row[RIN1_IDX["WarehouseCode"]] = master_config.warehouse_code
+    row[RIN1_IDX["WarehouseCode"]] = eff_whs
     row[RIN1_IDX["TaxCode"]] = master_config.tax_code
     row[RIN1_IDX["UnitPrice"]] = float(wo_rounded)
     row[RIN1_IDX["COGSCostingCode"]] = costing_code_1
     row[RIN1_IDX["COGSCostingCode2"]] = rep
     row[RIN1_IDX["COGSCostingCode3"]] = master_config.costing_code_3
     row[RIN1_IDX["COGSCostingCode4"]] = costing_code_4
-    row[RIN1_IDX["COGSCostingCode5"]] = master_config.costing_code_5
+    row[RIN1_IDX["COGSCostingCode5"]] = eff_whs
     return row
 
 
@@ -1218,6 +1338,13 @@ def build_dtw_records(
             docnum=src.docnum,
             master_config=master_config,
         )
+        brand_whs = master_config.brand_warehouses.get(src.brand.strip().upper())
+        if not brand_whs:
+            raise ValueError(
+                f"Missing 'Warehouse Code' for brand '{src.brand}' on Docnum {src.docnum} ({src.source_sheet}). "
+                f"Add its Warehouse Code in BRAND_MASTER in {master_config.master_source} "
+                "(fallback warehouse codes are disabled — process aborted)."
+            )
         rin1_row = _build_rin1_row(
             seq_num=seq_num,
             item_code=item_code,
@@ -1226,6 +1353,7 @@ def build_dtw_records(
             rep=src.rep,
             costing_code_4=costing_code_4,
             master_config=master_config,
+            warehouse_code=brand_whs,
         )
 
         records.append(
@@ -1452,42 +1580,86 @@ def _load_master_config(
     return load_master_from_google_sheets(resolved_sheet_id, reauth=reauth)
 
 
+def _discover_brand_sheets(
+    wb: openpyxl.Workbook,
+    master_config: MasterConfig,
+) -> list[tuple[str, str | None]]:
+    """Return active (sheet_name, fixed_brand) pairs present in ``wb`` using live BRAND_MASTER groups."""
+    configured: list[tuple[str, str | None]] = []
+    for group_name, raw_brands in master_config.report_brand_groups:
+        if group_name in wb.sheetnames:
+            fixed_brand = None if group_name in master_config.multi_brand_groups else raw_brands[0]
+            configured.append((group_name, fixed_brand))
+    if configured:
+        return configured
+
+    discovered: list[tuple[str, str | None]] = []
+    for s in wb.sheetnames:
+        if s in NON_DETAIL_SHEETS or s.endswith(" SALE"):
+            continue
+        ws = wb[s]
+        rows_head = list(ws.iter_rows(min_row=3, max_row=3, values_only=True))
+        if not rows_head or not rows_head[0]:
+            continue
+        hdr = [str(c).strip() if c is not None else "" for c in rows_head[0]]
+        if "Cus.code" in hdr and "Docnum" in hdr and "ADD VALUE" in hdr:
+            fixed_brand = None if "BRAND" in hdr else s
+            discovered.append((s, fixed_brand))
+    return discovered
+
+
+def _extract_report_inputs_from_wb(
+    wb: openpyxl.Workbook,
+    input_path: Path,
+    master_config: MasterConfig,
+    allow_report_rep_fallback: bool,
+) -> tuple[str, dict[str, int], dict[str, int], dict[str, int], list[DiscountSourceRow], dict[str, int]]:
+    month_label = extract_report_month(wb, input_path)
+    rep_map, supplemented_reps, rep_hints = build_rep_lookup(
+        wb,
+        master_config,
+        allow_report_fallback=allow_report_rep_fallback,
+    )
+
+    active_sheets = _discover_brand_sheets(wb, master_config)
+    if not active_sheets:
+        raise ValueError(f"No brand detail sheets found in {input_path.name}")
+
+    source_rows: list[DiscountSourceRow] = []
+    sheet_counts: dict[str, int] = {}
+
+    for sheet_name, fixed_brand in active_sheets:
+        ws = wb[sheet_name]
+        rows_head = list(ws.iter_rows(min_row=3, max_row=3, values_only=True))
+        hdr = [str(c).strip() if c is not None else "" for c in (rows_head[0] if rows_head else ())]
+        effective_fixed_brand = None if "BRAND" in hdr else fixed_brand
+        rows = parse_brand_sheet(
+            ws_formulas=ws,
+            ws_values=None,
+            fixed_brand=effective_fixed_brand,
+            cash_discount_rates=master_config.cash_discount_rates,
+        )
+        source_rows.extend(rows)
+        sheet_counts[sheet_name] = len(rows)
+
+    if not source_rows:
+        raise ValueError(f"No discount rows found in {input_path}")
+
+    return month_label, rep_map, supplemented_reps, rep_hints, source_rows, sheet_counts
+
+
 def _extract_report_inputs(
     input_path: Path,
     master_config: MasterConfig,
     allow_report_rep_fallback: bool,
 ) -> tuple[str, dict[str, int], dict[str, int], dict[str, int], list[DiscountSourceRow], dict[str, int]]:
     wb_formulas = openpyxl.load_workbook(input_path, read_only=True, data_only=False)
-    wb_values = openpyxl.load_workbook(input_path, read_only=True, data_only=True)
     try:
-        month_label = extract_report_month(wb_formulas, input_path)
-        rep_map, supplemented_reps, rep_hints = build_rep_lookup(
-            wb_formulas,
-            master_config,
-            allow_report_fallback=allow_report_rep_fallback,
+        return _extract_report_inputs_from_wb(
+            wb_formulas, input_path, master_config, allow_report_rep_fallback
         )
-
-        source_rows: list[DiscountSourceRow] = []
-        sheet_counts: dict[str, int] = {}
-
-        for sheet_name, fixed_brand in SOURCE_SHEETS:
-            if sheet_name not in wb_formulas.sheetnames:
-                raise ValueError(f"Expected sheet '{sheet_name}' not found in {input_path.name}")
-            rows = parse_brand_sheet(
-                ws_formulas=wb_formulas[sheet_name],
-                ws_values=wb_values[sheet_name] if sheet_name in wb_values.sheetnames else None,
-                fixed_brand=fixed_brand,
-            )
-            source_rows.extend(rows)
-            sheet_counts[sheet_name] = len(rows)
     finally:
         wb_formulas.close()
-        wb_values.close()
-
-    if not source_rows:
-        raise ValueError(f"No discount rows found in {input_path}")
-
-    return month_label, rep_map, supplemented_reps, rep_hints, source_rows, sheet_counts
 
 
 def append_sap_dtw_sheets_to_workbook(
@@ -1505,20 +1677,19 @@ def append_sap_dtw_sheets_to_workbook(
     effective_date = posting_date or date.today()
     master_config = _load_master_config(sheet_id=sheet_id, excel_master=excel_master, reauth=reauth)
 
-    month_label, rep_map, supplemented_reps, rep_hints, source_rows, sheet_counts = _extract_report_inputs(
-        target_path, master_config, allow_report_rep_fallback
-    )
-    records = build_dtw_records(
-        source_rows=source_rows,
-        month_label=month_label,
-        posting_date=effective_date,
-        master_config=master_config,
-        rep_map=rep_map,
-        rep_hints=rep_hints,
-    )
-
     wb = openpyxl.load_workbook(target_path)
     try:
+        month_label, rep_map, supplemented_reps, rep_hints, source_rows, sheet_counts = (
+            _extract_report_inputs_from_wb(wb, target_path, master_config, allow_report_rep_fallback)
+        )
+        records = build_dtw_records(
+            source_rows=source_rows,
+            month_label=month_label,
+            posting_date=effective_date,
+            master_config=master_config,
+            rep_map=rep_map,
+            rep_hints=rep_hints,
+        )
         _populate_dtw_sheets(wb, records, insert_after=insert_after)
         wb.save(target_path)
     finally:
@@ -1549,19 +1720,19 @@ def _build_summary_dict(
     embedded: bool,
 ) -> dict[str, Any]:
     sheet_totals: dict[str, Decimal] = {sname: Decimal("0") for sname in sheet_counts}
-    # Attribute each converted record's effective add_value back to its source sheet label
-    source_sheet_by_brand = {
-        "BI TVS": "BI TVS",
-        "DANA": "3BS",
-        "DANA SPICER": "3BS",
-        "SVL": "3BS",
-        "SVL CLUTCH": "3BS",
-        "WABCO": "WABCO",
-    }
+    # Attribute each converted record's effective add_value back to its live BRAND_MASTER Report Group
+    source_sheet_by_brand: dict[str, str] = {}
+    for group_name, raw_brands in master_config.report_brand_groups:
+        source_sheet_by_brand[group_name.upper()] = group_name
+        for rb in raw_brands:
+            source_sheet_by_brand[rb.upper()] = group_name
     for rec in records:
-        target_sheet = source_sheet_by_brand.get(rec.brand.upper())
+        target_sheet = source_sheet_by_brand.get(rec.brand.upper(), rec.brand.upper())
         if target_sheet in sheet_totals:
             sheet_totals[target_sheet] += rec.add_value
+        elif len(sheet_totals) == 1:
+            only_key = next(iter(sheet_totals))
+            sheet_totals[only_key] += rec.add_value
 
     docnum_counts = Counter(r.docnum for r in records)
     multi_brand_docs = {
@@ -1580,7 +1751,6 @@ def _build_summary_dict(
         "master_source": master_config.master_source,
         "brand_discounts_from_sheet": len(master_config.brand_discounts),
         "has_settings_tab": master_config.has_settings_tab,
-        "default_discount_pct": float(master_config.default_discount_rate),
         "vat_divisor": float(master_config.vat_divisor),
         "supplemented_reps": supplemented_reps,
         "month_label": month_label,
@@ -1764,18 +1934,15 @@ def main() -> int:
         print(f"Master Source    : {cfg.master_source}")
         print(f"Active SPO Codes : {len(cfg.rep_map)} ({', '.join(sorted(cfg.rep_map)[:8])}, ...)")
         print(f"Active Brand Keys: {len(cfg.brand_lookup)}")
-        print(f"Discount % Keys  : {len(cfg.brand_discounts)}"
-              + (" (none set yet — add 'Discount %' column to BRAND_MASTER)" if not cfg.brand_discounts else ""))
-        print(f"EXCLUDED_CUSTS   : {'Loaded' if cfg.has_excluded_customers_tab else 'Fallback'} "
-              f"({len(cfg.excluded_customers)} codes: {', '.join(cfg.excluded_customers) or '(none)'})")
-        print(f"EXCLUDED_SPO     : {'Loaded' if cfg.has_excluded_spo_tab else 'Fallback'} "
-              f"({len(cfg.excluded_reps)} codes: {', '.join(cfg.excluded_reps) or '(none)'})")
-        print(f"SETTINGS Tab     : {'Loaded' if cfg.has_settings_tab else 'Not found (using defaults)'} "
-              f"(Default={cfg.default_discount_rate * Decimal('100'):g}%, "
-              f"MinThresh={cfg.min_sales_threshold:,.0f}, CashDisc={cfg.cash_discount_rates})")
-        print(f"SAP_SETTINGS Tab : {'Loaded' if cfg.has_sap_settings_tab else 'Not found (using defaults)'} "
-              f"(VATDiv={cfg.vat_divisor}, Series={cfg.sap_series}, Whs={cfg.warehouse_code}, "
-              f"Tax={cfg.tax_code}, Tag='{cfg.num_at_card_tag}')")
+        print(f"Report Groups    : {len(cfg.report_brand_groups)} "
+              + ", ".join(f"{g}[{cfg.brand_warehouses[g]}]" for g, _ in cfg.report_brand_groups))
+        print(f"Discount % Keys  : {len(cfg.brand_discounts)}")
+        print(f"EXCLUDED_CUSTS   : Loaded ({len(cfg.excluded_customers)} codes: {', '.join(cfg.excluded_customers) or '(none)'})")
+        print(f"EXCLUDED_SPO     : Loaded ({len(cfg.excluded_reps)} codes: {', '.join(cfg.excluded_reps) or '(none)'})")
+        print(f"SETTINGS Tab     : Loaded (CashDisc={cfg.cash_discount_rates}, no fallbacks)")
+        print(f"SAP_SETTINGS Tab : Loaded "
+              f"(VATDiv={cfg.vat_divisor}, Series={cfg.sap_series}, Whs=Per-Brand[{len(cfg.brand_warehouses)} keys, no fallback], "
+              f"Tax={cfg.tax_code}, CC3={cfg.costing_code_3}, Tag='{cfg.num_at_card_tag}')")
         print("=" * 68)
         return 0
 

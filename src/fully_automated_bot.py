@@ -10,6 +10,7 @@ import warnings
 import datetime
 from datetime import datetime as dt, timedelta
 import smtplib
+import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
@@ -76,9 +77,9 @@ CREDIT_CONTROL_EMAIL = os.environ.get("CREDIT_CONTROL_EMAIL")
 EMAIL_METHOD = os.environ.get("EMAIL_METHOD", "smtp")
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 try:
-    SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+    SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
 except ValueError:
-    SMTP_PORT = 587
+    SMTP_PORT = 465
 SMTP_USER = os.environ.get("SMTP_USER")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
 
@@ -127,8 +128,8 @@ DOWNLOAD_DIR = os.path.join(WORK_DIR, "Temp_Downloads")
 RAW_DATA_DIR = os.path.join(WORK_DIR, "Sales_Raw_Data")
 ABS_DOWNLOAD_DIR = os.path.abspath(DOWNLOAD_DIR)
 REPORTS_DIR = os.path.join(BASE_DIR, "reports")
-_ASSET_LOGO_PATH = os.path.join(BASE_DIR, "assets", "ekway_logo.png")
-COMPANY_LOGO_PATH = _ASSET_LOGO_PATH if os.path.exists(_ASSET_LOGO_PATH) else os.path.join(BASE_DIR, "ekway_logo.png")
+_ASSET_LOGO_PATH = os.path.join(BASE_DIR, "assets", "dsl_logo.png")
+COMPANY_LOGO_PATH = _ASSET_LOGO_PATH if os.path.exists(_ASSET_LOGO_PATH) else os.path.join(BASE_DIR, "dsl_logo.png")
 
 # ================= HELPER FUNCTIONS =================
 
@@ -163,42 +164,28 @@ def _is_cash_discount(disc_pct, cash_rates):
 def _load_google_report_rules():
     import convert_to_sap_dtw
     rules = convert_to_sap_dtw.fetch_report_rules()
-    rates = rules["brand_rates"]
-    default_pct = rules["default_discount_rate"]
     source_desc = rules["source_desc"]
-    if rates:
-        log(f"Loaded Discount % for {len(rates)} brand/alias keys from {source_desc}.")
-    else:
-        log(
-            f"Warning: No 'Discount %' column/values found in {source_desc} (BRAND_MASTER); "
-            f"using default {default_pct*100:g}% until 'Discount %' is populated."
-        )
-    if rules.get("has_excluded_customers_tab"):
-        log(f"Loaded {len(rules['excluded_customers'])} active EXCLUDED_CUSTOMERS from {source_desc}.")
-    if rules.get("has_excluded_spo_tab"):
-        log(f"Loaded {len(rules['excluded_reps'])} active EXCLUDED_SPO from {source_desc}: {rules['excluded_reps']}.")
-    if rules["has_settings_tab"] or rules.get("has_sap_settings_tab"):
-        log(
-            f"Loaded SETTINGS/SAP_SETTINGS from {source_desc}: "
-            f"Default={default_pct*100:g}%, MinSales={rules['min_sales_threshold']:,.0f}, "
-            f"CashDisc={rules['cash_discount_rates']}, ExclCust={len(rules['excluded_customers'])}, "
-            f"ExclReps={rules['excluded_reps']}"
-        )
-    else:
-        log(
-            f"Note: No 'SETTINGS' tab found in {source_desc}; "
-            f"using safe default rules (Default={default_pct*100:g}%, MinSales={rules['min_sales_threshold']:,.0f})."
-        )
+    groups_summary = ", ".join(
+        f"{g}[{rules['brand_warehouses'][g]}]" for g, _ in rules["brand_groups"]
+    )
+    log(
+        f"Loaded {len(rules['brand_groups'])} active Report Group(s) from {source_desc}: {groups_summary}."
+    )
+    log(
+        f"Loaded {len(rules['excluded_customers'])} active EXCLUDED_CUSTOMERS, "
+        f"{len(rules['excluded_reps'])} active EXCLUDED_SPO {rules['excluded_reps']}, "
+        f"CashDisc={rules['cash_discount_rates']} (no fallbacks)."
+    )
     return rules
 
-def _resolve_brand_discount(brand_label, brand_rates, default_rate, warned_brands):
+def _resolve_brand_discount(brand_label, brand_rates):
     key = str(brand_label or "").strip().upper()
     if key in brand_rates:
         return float(brand_rates[key])
-    if key not in warned_brands:
-        warned_brands.add(key)
-        log(f"Warning: Brand '{brand_label}' missing 'Discount %' in Google Sheets BRAND_MASTER; using {default_rate*100:g}%.")
-    return float(default_rate)
+    raise ValueError(
+        f"Brand '{brand_label}' is missing 'Discount %' in Google Sheets BRAND_MASTER — "
+        "process aborted (fallbacks are disabled)."
+    )
 
 def clean_folders():
     for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
@@ -241,10 +228,25 @@ def get_numeric_len(val):
     except (ValueError, TypeError):
         return len(str(val))
 
+# All brand groups, sections, multi-brand combinations, thresholds, discounts, warehouses,
+# and exclusions are loaded live from Google Sheets (BRAND_MASTER / SETTINGS / SAP_SETTINGS).
+
+def _resolve_brand_threshold(brand_label, brand_thresholds):
+    key = str(brand_label or "").strip().upper()
+    if key in brand_thresholds:
+        return float(brand_thresholds[key])
+    raise ValueError(
+        f"Brand '{brand_label}' is missing 'Min Sales Threshold' in Google Sheets BRAND_MASTER — "
+        "process aborted (fallbacks are disabled)."
+    )
+
 def autofit_sheet_columns(sheet, start_row=1):
     # Automatically skip first two rows for detailed sheets containing titles to prevent Column A stretching
-    if start_row == 1 and sheet.title in ["BI TVS", "3BS", "WABCO", "NON ARCH", "FULL GRN", "ADD DIS"]:
-        start_row = 3
+    if start_row == 1:
+        if sheet.title in ("NON ARCH", "FULL GRN", "ADD DIS"):
+            start_row = 3
+        elif sheet.max_row >= 3 and str(sheet.cell(row=3, column=1).value or "").strip() == "Cus.code":
+            start_row = 3
     cols_data = list(sheet.iter_cols(values_only=True))
     if not cols_data:
         return
@@ -639,25 +641,52 @@ def run_downloader(headless=True):
 
 # ================= LEVEL 1: SALES PROCESSING =================
 
-def run_sales_processing(input_file, output_file, rules=None):
-    log(f"Loading Sales input '{input_file}'...")
+def run_sales_processing(input_file, output_file, rules=None, brand_groups=None, preloaded_df=None, raw_sheet_name="DSL Sales Details - Spares"):
     rules = rules or _load_google_report_rules()
+    active_groups = brand_groups or rules["brand_groups"]
+    multi_brand_groups = set(rules["multi_brand_groups"])
     brand_discount_rates = rules["brand_rates"]
-    default_discount_rate = float(rules["default_discount_rate"])
-    min_sales_threshold = float(rules["min_sales_threshold"])
+    brand_thresholds = rules["brand_thresholds"]
     cash_discount_rates = tuple(rules["cash_discount_rates"])
     excluded_cus_codes = {str(c).strip().upper() for c in rules["excluded_customers"]}
     excluded_reps = {str(r).strip().upper() for r in rules["excluded_reps"]}
-    warned_discount_brands = set()
-    try:
-        df = pd.read_excel(input_file, sheet_name="Ekway Sales Details")
-    except PermissionError:
-        log(f"Error: Permission denied when reading '{input_file}'. Close the file in Excel.")
-        return False
+    excluded_cus_reasons = {str(k).strip().upper(): str(v).strip() for k, v in rules.get("excluded_customer_reasons", {}).items()}
+    excluded_rep_reasons = {str(k).strip().upper(): str(v).strip() for k, v in rules.get("excluded_rep_reasons", {}).items()}
+    if preloaded_df is not None:
+        df = preloaded_df.copy()
+    else:
+        log(f"Loading Sales input '{input_file}'...")
+        try:
+            wb_probe = openpyxl.load_workbook(input_file, read_only=True)
+            raw_sheet_name = next(
+                (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb_probe.sheetnames),
+                wb_probe.sheetnames[0],
+            )
+            wb_probe.close()
+            df = pd.read_excel(input_file, sheet_name=raw_sheet_name)
+        except PermissionError:
+            log(f"Error: Permission denied when reading '{input_file}'. Close the file in Excel.")
+            return False
+
+    # Normalize DSL vs Ekway column headers
+    col_renames = {
+        "Cus. code": "Cus.code",
+        "Rep.": "Rep",
+        "Line Amount Without VAT.": "Lineamntwithoutvat",
+        "Line VAT. Amnt.": "Line Vat Amnt",
+        "Line Amount With VAT": "Lineamntwithvat",
+    }
+    raw_columns = list(df.columns)
+    df = df.rename(columns={k: v for k, v in col_renames.items() if k in df.columns})
+    df["Brand"] = df["Brand"].astype(str).str.strip().str.upper()
+    kept_brands = [b for _, blist in active_groups for b in blist]
+
+    # Extract only target brand(s) first so the workbook stays fast and lightweight
+    df = df[df["Brand"].isin(kept_brands)].copy()
     
     log("Sorting sales data chronologically...")
     df["Docdate_dt"] = pd.to_datetime(df["Docdate"], errors="coerce")
-    df = df.sort_values(by="Docdate_dt", ascending=True, kind="mergesort")
+    df = df.sort_values(by="Docdate_dt", ascending=True, kind="mergesort").reset_index(drop=True)
     
     valid_dates = df["Docdate_dt"].dropna()
     if not valid_dates.empty:
@@ -665,35 +694,13 @@ def run_sales_processing(input_file, output_file, rules=None):
         month_year_str = first_date.strftime("%B %Y").upper()
         log(f"Dynamic report period: {month_year_str}")
     else:
-        month_year_str = "MAY 2026"
+        month_year_str = "OCTOBER 2026"
     
-    try:
-        wb = openpyxl.load_workbook(input_file)
-    except PermissionError:
-        log(f"Error: Permission denied when loading '{input_file}' with openpyxl.")
-        return False
-        
-    src_sheet = wb["Ekway Sales Details"]
-    
-    log("Caching source sheet rows in memory...")
-    src_rows = list(src_sheet.iter_rows())
-    
-    sheets_to_clean = ["COPY", "CN", "NON ARCH"]
-    brand_prefixes = ["BI TVS", "3BS", "WABCO", "DANA_SVL_CLUTCH"]
-    for prefix in brand_prefixes:
-        sheets_to_clean.append(f"{prefix} SALE")
-        sheets_to_clean.append(f"{prefix}")
-        
-    for sheet_name in sheets_to_clean:
-        if sheet_name in wb.sheetnames:
-            del wb[sheet_name]
-            
-    copy_sheet = wb.create_sheet("COPY")
-    cn_sheet = wb.create_sheet("CN")
-    
-    copy_sheet.views.sheetView[0].showGridLines = True
-    cn_sheet.views.sheetView[0].showGridLines = True
-            
+    wb = openpyxl.Workbook()
+    src_sheet = wb.active
+    src_sheet.title = raw_sheet_name
+    src_sheet.views.sheetView[0].showGridLines = True
+
     default_font = Font(name="Aptos Narrow", size=11)
     bold_font = Font(name="Aptos Narrow", size=11, bold=True)
     title_font = Font(name="Aptos Narrow", size=12, bold=True, underline="single")
@@ -701,6 +708,45 @@ def run_sales_processing(input_file, output_file, rules=None):
     yellow_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
     brand_fill = PatternFill(start_color="C1F0C8", end_color="C1F0C8", fill_type="solid")
     yellow_fill_column = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
+
+    # Write extracted target-brand rows into raw_sheet_name
+    export_cols = [col_renames.get(c, c) for c in raw_columns]
+    src_sheet.append(raw_columns)
+    for col_idx in range(1, len(raw_columns) + 1):
+        src_sheet._cells[(1, col_idx)].font = bold_font
+
+    src_headers = [str(c).strip() for c in raw_columns]
+    brand_col_idx = (src_headers.index("Brand") + 1) if "Brand" in src_headers else 6
+    col_wo_vat_idx = next((src_headers.index(c) + 1 for c in ("Line Amount Without VAT.", "Lineamntwithoutvat") if c in src_headers), 23)
+    col_vat_idx = next((src_headers.index(c) + 1 for c in ("Line VAT. Amnt.", "Line Vat Amnt") if c in src_headers), 24)
+    col_with_vat_idx = next((src_headers.index(c) + 1 for c in ("Line Amount With VAT", "Lineamntwithvat") if c in src_headers), 22)
+    col_disc_idx = (src_headers.index("Discount%") + 1) if "Discount%" in src_headers else 18
+    money_col_indices = {col_wo_vat_idx, col_vat_idx, col_with_vat_idx}
+    if "Price" in src_headers:
+        money_col_indices.add(src_headers.index("Price") + 1)
+    if "Unit Cost" in src_headers:
+        money_col_indices.add(src_headers.index("Unit Cost") + 1)
+    date_col_indices = {src_headers.index(c) + 1 for c in ("Docdate", "Due Date") if c in src_headers}
+
+    for row_tuple in df[export_cols].itertuples(index=False, name=None):
+        src_sheet.append(list(row_tuple))
+        r_idx = src_sheet.max_row
+        for c_idx in range(1, len(raw_columns) + 1):
+            cell = src_sheet._cells[(r_idx, c_idx)]
+            cell.font = default_font
+            if c_idx in money_col_indices:
+                cell.number_format = "#,##0.00"
+            elif c_idx in date_col_indices:
+                cell.number_format = "yyyy-mm-dd"
+
+    log("Caching extracted brand rows in memory...")
+    src_rows = list(src_sheet.iter_rows())
+            
+    copy_sheet = wb.create_sheet("COPY")
+    cn_sheet = wb.create_sheet("CN")
+    
+    copy_sheet.views.sheetView[0].showGridLines = True
+    cn_sheet.views.sheetView[0].showGridLines = True
             
     def copy_row_fast(src_row_idx, dest_sheet):
         src_row_cells = src_rows[src_row_idx - 1]
@@ -711,7 +757,7 @@ def run_sales_processing(input_file, output_file, rules=None):
             dest_cell = dest_sheet._cells[(dest_row_idx, col_idx)]
             dest_cell.number_format = src_cell.number_format
             dest_cell.font = default_font
-            if dest_sheet == copy_sheet and col_idx == 16:
+            if dest_sheet == copy_sheet and col_idx == brand_col_idx:
                 dest_cell.fill = yellow_fill_column
 
     def make_row_bold(sheet, row_idx):
@@ -720,55 +766,41 @@ def run_sales_processing(input_file, output_file, rules=None):
                 sheet._cells[(row_idx, col_idx)].font = bold_font
 
     log("Filtering Credit Notes into 'CN' sheet...")
-    df_cn = df[df["Doctype"] == "CN"]
+    doctypes = df["Doctype"].astype(str).str.strip()
+    df_cn = df[doctypes == "CN"]
     copy_row_fast(1, cn_sheet)
     make_row_bold(cn_sheet, 1)
     for df_idx in df_cn.index:
         copy_row_fast(df_idx + 2, cn_sheet)
         
     log("Filtering Invoices into 'COPY' sheet blocks...")
-    doctypes = df["Doctype"].astype(str).str.strip()
-    df_in = df[doctypes == "IN"].copy()
-    kept_brands = ["BI TVS", "WABCO", "DANA", "SVL CLUTCH", "SVL"]
-    df_in_filtered = df_in[df_in["Brand"].isin(kept_brands)].copy()
+    df_in_filtered = df[doctypes == "IN"].copy()
     # Include both IN and CN rows when computing net ("pure") brand sales totals
-    df_all_filtered = df[doctypes.isin(["IN", "CN"]) & df["Brand"].isin(kept_brands)].copy()
+    df_all_filtered = df[doctypes.isin(["IN", "CN"])].copy()
     
-    df_block1 = df_in_filtered[df_in_filtered["Brand"] == "BI TVS"]
-    df_block2 = df_in_filtered[df_in_filtered["Brand"].isin(["DANA", "SVL", "SVL CLUTCH"])].sort_values(
-        by=["Brand", "Docdate_dt"], ascending=[True, True], kind="mergesort"
-    )
-    df_block3 = df_in_filtered[df_in_filtered["Brand"] == "WABCO"]
+    group_blocks = []
+    for block_idx, (prefix, brand_list) in enumerate(active_groups):
+        if len(brand_list) > 1:
+            df_blk = df_in_filtered[df_in_filtered["Brand"].isin(brand_list)].sort_values(
+                by=["Brand", "Docdate_dt"], ascending=[True, True], kind="mergesort"
+            )
+        else:
+            df_blk = df_in_filtered[df_in_filtered["Brand"].isin(brand_list)]
+        df_sales_blk = df_all_filtered[df_all_filtered["Brand"].isin(brand_list)]
+        group_blocks.append((df_blk, df_sales_blk, prefix))
 
-    df_sales_block1 = df_all_filtered[df_all_filtered["Brand"] == "BI TVS"]
-    df_sales_block2 = df_all_filtered[df_all_filtered["Brand"].isin(["DANA", "SVL", "SVL CLUTCH"])]
-    df_sales_block3 = df_all_filtered[df_all_filtered["Brand"] == "WABCO"]
-    
-    # Block 1
-    copy_row_fast(1, copy_sheet)
-    make_row_bold(copy_sheet, copy_sheet.max_row)
-    for df_idx in df_block1.index:
-        copy_row_fast(df_idx + 2, copy_sheet)
-        
-    # Block 2
-    copy_sheet.append([])
-    copy_sheet.cell(row=copy_sheet._current_row, column=16).fill = yellow_fill_column
-    copy_row_fast(1, copy_sheet)
-    make_row_bold(copy_sheet, copy_sheet.max_row)
-    for df_idx in df_block2.index:
-        copy_row_fast(df_idx + 2, copy_sheet)
-        
-    # Block 3
-    copy_sheet.append([])
-    copy_sheet.cell(row=copy_sheet._current_row, column=16).fill = yellow_fill_column
-    copy_row_fast(1, copy_sheet)
-    make_row_bold(copy_sheet, copy_sheet.max_row)
-    for df_idx in df_block3.index:
-        copy_row_fast(df_idx + 2, copy_sheet)
+        if block_idx > 0:
+            copy_sheet.append([])
+            copy_sheet.cell(row=copy_sheet._current_row, column=brand_col_idx).fill = yellow_fill_column
+        copy_row_fast(1, copy_sheet)
+        make_row_bold(copy_sheet, copy_sheet.max_row)
+        for df_idx in df_blk.index:
+            copy_row_fast(df_idx + 2, copy_sheet)
         
     non_arch_rows = []
         
     def process_brand_report(df_group, df_sales_group, brand_name):
+        is_multi_brand = brand_name in multi_brand_groups
         summary_sheet_name = f"{brand_name} SALE"
         
         # Summary (net IN + CN pure sales per customer)
@@ -778,7 +810,9 @@ def run_sales_processing(input_file, output_file, rules=None):
         
         summary_sheet.cell(row=3, column=1, value="Row Labels").font = bold_font
         summary_sheet.cell(row=3, column=2, value="Sum of Lineamntwithvat").font = bold_font
-        format_with_vat = src_sheet.cell(row=2, column=24).number_format or "General"
+        format_with_vat = src_sheet.cell(row=2, column=col_with_vat_idx).number_format or "#,##0.00"
+        if format_with_vat == "General":
+            format_with_vat = "#,##0.00"
         
         current_row = 4
         for _, row in df_sum.iterrows():
@@ -799,13 +833,9 @@ def run_sales_processing(input_file, output_file, rules=None):
         autofit_sheet_columns(summary_sheet)
         
         total_sale_lookup = df_sum.set_index("Cus.code")["Lineamntwithvat"].to_dict()
-        docnum_to_brand = {}
-        if brand_name == "3BS":
-            for _, row in df_group.iterrows():
-                docnum_to_brand[row["Docnum"]] = row["Brand"]
 
         # Details
-        group_cols = ["Cus.code", "Cus.name", "Discount%", "Docnum", "Rep"]
+        group_cols = ["Cus.code", "Cus.name", "Discount%", "Docnum", "Rep", "Brand"] if is_multi_brand else ["Cus.code", "Cus.name", "Discount%", "Docnum", "Rep"]
         agg_cols = ["Lineamntwithoutvat", "Line Vat Amnt", "Lineamntwithvat"]
         df_details = df_group.groupby(group_cols, as_index=False)[agg_cols].sum()
         
@@ -822,7 +852,11 @@ def run_sales_processing(input_file, output_file, rules=None):
             total_sale = total_sale_lookup.get(cus_code, 0.0)
             clean_total_sale = clean_total_sale_lookup.get(cus_code, 0.0)
             
-            brand_val = docnum_to_brand.get(row["Docnum"], "") if brand_name == "3BS" else brand_name
+            brand_val = row["Brand"] if is_multi_brand else brand_name
+            effective_brand = brand_val
+            brand_min_threshold = _resolve_brand_threshold(
+                effective_brand, brand_thresholds
+            )
             is_excluded = False
             excl_reason = ""
             sort_key = ""
@@ -831,16 +865,25 @@ def run_sales_processing(input_file, output_file, rules=None):
             cus_key = str(cus_code).strip().upper()
             rep_key = str(rep_code).strip().upper()
 
-            # Exclusion 1: Discount already given (Discount% > 0 and not a configured cash discount tier)
-            if disc_pct > 0.0 and not _is_cash_discount(disc_pct, cash_discount_rates):
+            # Exclusion priority: 1) Excluded Customer/SPO from Google Sheet (using sheet Reason),
+            # 2) Already Discounted / Negative Discount, 3) Below Threshold
+            if cus_key in excluded_cus_codes:
+                is_excluded = True
+                excl_reason = excluded_cus_reasons.get(cus_key, "Excluded Customer")
+                sort_key = "3"
+            elif rep_key in excluded_reps:
+                is_excluded = True
+                excl_reason = excluded_rep_reasons.get(rep_key, "Excluded SPO")
+                sort_key = "3"
+            elif disc_pct > 0.0 and not _is_cash_discount(disc_pct, cash_discount_rates):
                 is_excluded = True
                 excl_reason = "Already Discounted"
                 sort_key = "1"
-            elif cus_key in excluded_cus_codes or rep_key in excluded_reps:
+            elif disc_pct < 0.0:
                 is_excluded = True
-                excl_reason = "Excluded Customer/Rep"
-                sort_key = "3"
-            elif clean_total_sale < min_sales_threshold:
+                excl_reason = "Negative Discount"
+                sort_key = "1"
+            elif clean_total_sale < brand_min_threshold:
                 is_excluded = True
                 excl_reason = "Below Threshold"
                 sort_key = "2"
@@ -851,9 +894,8 @@ def run_sales_processing(input_file, output_file, rules=None):
                 gross_amnt = invoice_amnt_with_vat / divisor * 100.0
             else:
                 gross_amnt = invoice_amnt_with_vat
-            effective_brand = brand_val if brand_name == "3BS" else brand_name
             add_dis_rate = _resolve_brand_discount(
-                effective_brand, brand_discount_rates, default_discount_rate, warned_discount_brands
+                effective_brand, brand_discount_rates
             )
             add_value = gross_amnt * add_dis_rate
             
@@ -887,14 +929,19 @@ def run_sales_processing(input_file, output_file, rules=None):
         brand_sheet = wb.create_sheet(brand_name)
         brand_sheet.views.sheetView[0].showGridLines = True
         
-        title_text = f"DANA | SVL | SVL CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})" if brand_name == "3BS" else f"{brand_name} - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
+        if brand_name == "3BS":
+            title_text = f"DANA | SVL | SVL CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
+        elif brand_name == "MERITOR":
+            title_text = f"MERITOR | MERITOR CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
+        else:
+            title_text = f"{brand_name} - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
         brand_sheet.cell(row=1, column=1, value=title_text).font = title_font
         
         accent1_fill = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
         accent2_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
  
         headers = ["Cus.code", "TOTAL SALE", "Cus.name", "Docnum", "Discount%", "Rep", "INVOICE AMNT W/O VAT", "VAT AMNT", "INVOICE AMNT WITH VAT", "GROSS AMNT", "ADD DIS", "ADD VALUE"]
-        if brand_name == "3BS":
+        if is_multi_brand:
             headers.append("BRAND")
             
         brand_sheet.append([])
@@ -906,18 +953,20 @@ def run_sales_processing(input_file, output_file, rules=None):
             c.font = bold_font
             if col_idx == 11: c.fill = accent1_fill
             elif col_idx == 12: c.fill = accent2_fill
-            elif col_idx == 13 and brand_name == "3BS": c.fill = brand_fill
+            elif col_idx == 13 and is_multi_brand: c.fill = brand_fill
                 
-        format_without_vat = src_sheet.cell(row=2, column=22).number_format or "General"
-        format_vat = src_sheet.cell(row=2, column=23).number_format or "General"
-        format_disc = src_sheet.cell(row=2, column=21).number_format or "General"
+        format_without_vat = src_sheet.cell(row=2, column=col_wo_vat_idx).number_format or "#,##0.00"
+        if format_without_vat == "General": format_without_vat = "#,##0.00"
+        format_vat = src_sheet.cell(row=2, column=col_vat_idx).number_format or "#,##0.00"
+        if format_vat == "General": format_vat = "#,##0.00"
+        format_disc = src_sheet.cell(row=2, column=col_disc_idx).number_format or "General"
         
         df_kept = pd.DataFrame(kept_data)
         if not df_kept.empty:
             df_kept = df_kept.sort_values(by=["Cus.name", "Discount%"], ascending=[True, True])
             for _, row in df_kept.iterrows():
                 vals = [row["Cus.code"], row["TOTAL SALE"], row["Cus.name"], row["Docnum"], row["Discount%"], row["Rep"], row["INVOICE AMNT W/O VAT"], row["VAT AMNT"], row["INVOICE AMNT WITH VAT"], row["GROSS AMNT"], row["ADD DIS"], row["ADD VALUE"]]
-                if brand_name == "3BS":
+                if is_multi_brand:
                     vals.append(row["BRAND"])
                     
                 brand_sheet.append(vals)
@@ -942,9 +991,9 @@ def run_sales_processing(input_file, output_file, rules=None):
                         
                     if col_idx == 11: c.fill = accent1_fill
                     elif col_idx == 12: c.fill = accent2_fill
-                    elif col_idx == 13 and brand_name == "3BS": c.fill = brand_fill
+                    elif col_idx == 13 and is_multi_brand: c.fill = brand_fill
             
-        num_cols = 13 if brand_name == "3BS" else 12
+        num_cols = 13 if is_multi_brand else 12
         grand_total_vals = [None] * num_cols
         grand_total_vals[0] = "Grand Total"
         grand_total_vals[11] = df_kept["ADD VALUE"].sum() if not df_kept.empty else 0.0
@@ -960,11 +1009,7 @@ def run_sales_processing(input_file, output_file, rules=None):
                 
         autofit_sheet_columns(brand_sheet)
 
-    for df_block, df_sales_block, prefix in [
-        (df_block1, df_sales_block1, "BI TVS"),
-        (df_block2, df_sales_block2, "3BS"),
-        (df_block3, df_sales_block3, "WABCO"),
-    ]:
+    for df_block, df_sales_block, prefix in group_blocks:
         process_brand_report(df_block, df_sales_block, prefix)
         
     # NON ARCH
@@ -988,10 +1033,13 @@ def run_sales_processing(input_file, output_file, rules=None):
         elif col_idx == 12: c.fill = accent2_fill
         elif col_idx == 13: c.fill = brand_fill
         
-    format_without_vat = src_sheet.cell(row=2, column=22).number_format or "General"
-    format_vat = src_sheet.cell(row=2, column=23).number_format or "General"
-    format_with_vat = src_sheet.cell(row=2, column=24).number_format or "General"
-    format_disc = src_sheet.cell(row=2, column=21).number_format or "General"
+    format_without_vat = src_sheet.cell(row=2, column=col_wo_vat_idx).number_format or "#,##0.00"
+    if format_without_vat == "General": format_without_vat = "#,##0.00"
+    format_vat = src_sheet.cell(row=2, column=col_vat_idx).number_format or "#,##0.00"
+    if format_vat == "General": format_vat = "#,##0.00"
+    format_with_vat = src_sheet.cell(row=2, column=col_with_vat_idx).number_format or "#,##0.00"
+    if format_with_vat == "General": format_with_vat = "#,##0.00"
+    format_disc = src_sheet.cell(row=2, column=col_disc_idx).number_format or "General"
     
     df_non_arch = pd.DataFrame(non_arch_rows)
     if not df_non_arch.empty:
@@ -1033,7 +1081,7 @@ def run_sales_processing(input_file, output_file, rules=None):
     autofit_sheet_columns(src_sheet)
     
     log("Hiding temporary processing worksheets...")
-    sheets_to_hide = ["Ekway Sales Details", "BI TVS SALE", "3BS SALE", "WABCO SALE", "COPY", "CN", "NON ARCH"]
+    sheets_to_hide = [raw_sheet_name, "Ekway Sales Details", "COPY", "CN", "NON ARCH"] + [f"{p} SALE" for p, _ in active_groups]
     for sheet_name in sheets_to_hide:
         if sheet_name in wb.sheetnames:
             wb[sheet_name].sheet_state = "hidden"
@@ -1045,10 +1093,6 @@ def run_sales_processing(input_file, output_file, rules=None):
         log(f"Error: Permission denied when saving '{output_file}'. Close the file in Excel.")
         return False
     
-    if os.name == 'nt' and input_file:
-        _set_windows_file_attr(input_file, 0x02)
-        log(f"Hidden base file: '{input_file}'")
-
     return True
 
 # ================= LEVEL 2: CREDIT NOTES PROCESSING =================
@@ -1073,8 +1117,8 @@ def run_credit_notes_processing(input_file, output_file):
         log("Error: Key columns missing in Credit Notes Details.")
         return False
 
-    log("Filtering and sorting ESR rows...")
-    df_esr = df[df[col_cus_ref].astype(str).str.strip().str.upper().str.startswith("ESR")].copy()
+    log("Filtering and sorting DSR / ESR rows...")
+    df_esr = df[df[col_cus_ref].astype(str).str.strip().str.upper().str.startswith(("DSR", "ESR"))].copy()
     df_esr_sorted = df_esr.sort_values(by=col_cus_ref, ascending=True, kind="mergesort")
     
     try:
@@ -1208,17 +1252,15 @@ def run_credit_notes_processing(input_file, output_file):
         log(f"Error saving credit notes: {e}")
         return False
         
-    if os.name == 'nt' and input_file:
-        _set_windows_file_attr(input_file, 0x02)
-        log(f"Hidden base file: '{input_file}'")
-
     return True
 
 # ================= LEVEL 2: RETURNS COMBINATION =================
 
-def run_returns_processing(credit_note_file, sales_file, rules=None):
+def run_returns_processing(credit_note_file, sales_file, rules=None, brand_groups=None):
     log("Applying Credit Note Returns to Sales...")
     rules = rules or _load_google_report_rules()
+    active_groups = brand_groups or rules["brand_groups"]
+    multi_brand_groups = set(rules["multi_brand_groups"])
     cash_discount_rates = tuple(rules["cash_discount_rates"])
     if not os.path.exists(credit_note_file):
         log(f"Error: Credit notes processed file '{credit_note_file}' not found.")
@@ -1253,9 +1295,10 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
         log(f"Error loading Sales workbook: {e}")
         return False
 
+    active_brand_sheets = [p for p, _ in active_groups]
     ref_font_name = "Helvetica"
     ref_font_size = 10.0
-    for s_name in ["BI TVS", "3BS", "WABCO"]:
+    for s_name in active_brand_sheets:
         if s_name in wb.sheetnames:
             ws_ref = wb[s_name]
             ref_cell = ws_ref.cell(row=4, column=1)
@@ -1278,7 +1321,7 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
 
     full_grn_rows = []
 
-    for sheet_name in ["BI TVS", "3BS", "WABCO"]:
+    for sheet_name in active_brand_sheets:
         if sheet_name not in wb.sheetnames:
             log(f"Warning: Sheet '{sheet_name}' not found. Skipping.")
             continue
@@ -1412,7 +1455,7 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
                 ws._cells[(current_row, col_add_dis)].fill = accent1_fill
             if col_add_value:
                 ws._cells[(current_row, col_add_value)].fill = accent2_fill
-            if col_brand and sheet_name == "3BS":
+            if col_brand and sheet_name in multi_brand_groups:
                 ws._cells[(current_row, col_brand)].fill = brand_fill
 
         total_cols = len(headers)
@@ -1518,13 +1561,14 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
 
     # Combined Report
     log("Creating combined 'ADD DIS' sheet...")
-    brand_sheets = ["BI TVS", "3BS", "WABCO"]
+    brand_sheets = active_brand_sheets
     if "ADD DIS" in wb.sheetnames:
         del wb["ADD DIS"]
     
+    first_sale_tab = f"{brand_sheets[0]} SALE" if brand_sheets else "GOGO SALE"
     try:
-        bi_tvs_sale_idx = wb.sheetnames.index("BI TVS SALE")
-        target_idx = bi_tvs_sale_idx + 1
+        first_sale_idx = wb.sheetnames.index(first_sale_tab)
+        target_idx = first_sale_idx + 1
     except ValueError:
         target_idx = 4
         
@@ -1573,13 +1617,17 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
                     ws_combined.row_dimensions[target_row].height = h
             target_row += 1
             
-        if sheet_name != "WABCO":
+        if sheet_name != brand_sheets[-1]:
             for _ in range(3):
                 target_row += 1
                 
     autofit_sheet_columns(ws_combined, start_row=3)
     
-    sheets_to_hide = ["Ekway Sales Details", "COPY", "CN", "BI TVS SALE", "BI TVS", "3BS SALE", "3BS", "WABCO SALE", "WABCO", "NON ARCH", "FULL GRN"]
+    sheets_to_hide = (
+        ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
+        + [f"{p} SALE" for p in brand_sheets]
+        + list(brand_sheets)
+    )
     for s in sheets_to_hide:
         if s in wb.sheetnames:
             wb[s].sheet_state = "hidden"
@@ -1599,8 +1647,9 @@ def run_returns_processing(credit_note_file, sales_file, rules=None):
         match = re.search(r"\(([^)]+)\)", title_val)
         if match:
             month_year = match.group(1).strip()
+            brand_label = " - ".join(brand_sheets) if brand_sheets else "DSL"
             os.makedirs(REPORTS_DIR, exist_ok=True)
-            user_filename = os.path.join(REPORTS_DIR, f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year}.xlsx")
+            user_filename = os.path.join(REPORTS_DIR, f"{brand_label} - BRAND DISCOUNT REPORT - {month_year}.xlsx")
             try:
                 _remove_file_if_exists(user_filename)
             except Exception:
@@ -1628,7 +1677,12 @@ def run_workspace_cleanup():
             except Exception as e:
                 log(f"Warning: Could not remove directory {d}: {e}")
 
-    for filename in ["Ekway Sales Details.xlsx", "Ekway Credit Notes Details.xlsx"]:
+    for filename in [
+        "DSL Sales Details.xlsx",
+        "DSL Credit Notes Details.xlsx",
+        "Ekway Sales Details.xlsx",
+        "Ekway Credit Notes Details.xlsx",
+    ]:
         filepath = os.path.join(BASE_DIR, filename)
         if os.path.exists(filepath):
             try:
@@ -1639,81 +1693,90 @@ def run_workspace_cleanup():
 
 # ================= EMAIL UTILITIES =================
 
-def aggregate_brand_deductions(excel_path):
-    if not os.path.exists(excel_path):
-        raise FileNotFoundError(f"Excel report not found at: {excel_path}")
+def _normalize_excel_paths(excel_paths):
+    """Accept a single Excel report path or an iterable of paths and return a list of strings."""
+    if isinstance(excel_paths, (list, tuple, set)):
+        return [str(p) for p in excel_paths if p]
+    return [str(excel_paths)] if excel_paths else []
 
-    print(f"[{sys.argv[0]}] Loading Excel report data from: {excel_path}")
-    wb = openpyxl.load_workbook(excel_path, data_only=True)
 
-    brand_data = {}
-    brand_sheets = ["BI TVS", "3BS", "WABCO"]
+def aggregate_brand_deductions(excel_paths, rules=None):
+    paths = _normalize_excel_paths(excel_paths)
+    if not paths:
+        raise FileNotFoundError("No Excel report paths provided for aggregation.")
 
-    for s_name in brand_sheets:
-        if s_name not in wb.sheetnames:
-            print(f"Warning: Sheet {s_name} not found in workbook. Skipping.")
-            continue
+    rules = rules or _load_google_report_rules()
+    brand_order = [p for p, _ in rules["brand_groups"]]
+    raw_totals = {}
 
-        ws = wb[s_name]
-        headers = {}
-        for col_idx in range(1, ws.max_column + 1):
-            val = ws.cell(row=3, column=col_idx).value
-            if val is not None:
-                headers[val.strip()] = col_idx
+    for excel_path in paths:
+        if not os.path.exists(excel_path):
+            raise FileNotFoundError(f"Excel report not found at: {excel_path}")
 
-        col_docnum  = headers.get("Docnum")
-        col_inv_vat = headers.get("INVOICE AMNT WITH VAT")
-        col_disc    = headers.get("Discount%")
-        col_add_dis = headers.get("ADD DIS")
-        col_gross   = headers.get("GROSS AMNT")
-        col_add_val = headers.get("ADD VALUE")
+        print(f"[{sys.argv[0]}] Loading Excel report data from: {excel_path}")
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
 
-        if not col_add_val or not col_inv_vat or not col_gross:
-            print(f"Warning: Missing required columns in sheet {s_name}.")
-            continue
-
-        brand_sum = 0.0
-        for r in range(4, ws.max_row + 1):
-            docnum_val = ws.cell(row=r, column=col_docnum).value if col_docnum else None
-            if docnum_val == "Grand Total" or docnum_val is None:
+        for s_name in brand_order:
+            if s_name not in wb.sheetnames:
                 continue
 
-            inv_amt   = ws.cell(row=r, column=col_inv_vat).value
-            disc_pct  = ws.cell(row=r, column=col_disc).value if col_disc else 0.0
-            add_dis   = ws.cell(row=r, column=col_add_dis).value if col_add_dis else 0.10
-            gross_val = ws.cell(row=r, column=col_gross).value
+            ws = wb[s_name]
+            headers = {}
+            for col_idx in range(1, ws.max_column + 1):
+                val = ws.cell(row=3, column=col_idx).value
+                if val is not None:
+                    headers[str(val).strip()] = col_idx
 
-            if inv_amt is None:
+            col_docnum  = headers.get("Docnum")
+            col_inv_vat = headers.get("INVOICE AMNT WITH VAT")
+            col_add_dis = headers.get("ADD DIS")
+            col_gross   = headers.get("GROSS AMNT")
+            col_add_val = headers.get("ADD VALUE")
+
+            if not col_add_val or not col_inv_vat or not col_gross or not col_add_dis:
+                print(f"Warning: Missing required columns in sheet {s_name}.")
                 continue
 
-            try:
-                inv_amt_val = float(inv_amt)
-            except Exception:
-                continue
+            brand_sum = 0.0
+            for r in range(4, ws.max_row + 1):
+                docnum_val = ws.cell(row=r, column=col_docnum).value if col_docnum else None
+                if docnum_val == "Grand Total" or docnum_val is None:
+                    continue
 
-            if isinstance(gross_val, (int, float)):
-                gross_amt = float(gross_val)
-            else:
+                inv_amt   = ws.cell(row=r, column=col_inv_vat).value
+                add_dis   = ws.cell(row=r, column=col_add_dis).value
+                gross_val = ws.cell(row=r, column=col_gross).value
+                add_val   = ws.cell(row=r, column=col_add_val).value
+
+                if inv_amt is None:
+                    continue
+
+                if isinstance(add_val, (int, float)):
+                    brand_sum += float(add_val)
+                    continue
+
                 try:
-                    disc_pct_val = float(disc_pct) if disc_pct is not None else 0.0
+                    inv_amt_val = float(inv_amt)
                 except Exception:
-                    disc_pct_val = 0.0
-                gross_amt = inv_amt_val / (100.0 - disc_pct_val) * 100.0 if disc_pct_val in [5.0, 7.5] else inv_amt_val
+                    continue
 
-            try:
-                add_dis_val = float(add_dis) if add_dis is not None else 0.10
-            except Exception:
-                add_dis_val = 0.10
+                if add_dis is None:
+                    raise ValueError(
+                        f"Missing ADD DIS value on sheet '{s_name}' row {r} in '{excel_path}' (no fallback allowed)."
+                    )
+                add_dis_val = float(add_dis)
+                gross_amt = float(gross_val) if isinstance(gross_val, (int, float)) else inv_amt_val
+                brand_sum += gross_amt * add_dis_val
 
-            brand_sum += gross_amt * add_dis_val
+            raw_totals[s_name] = raw_totals.get(s_name, 0.0) + brand_sum
+            print(f"  -> Brand '{s_name}' aggregated additional discount total: LKR {brand_sum:,.2f}")
 
-        brand_data[s_name] = brand_sum
-        print(f"  -> Brand '{s_name}' aggregated additional discount total: LKR {brand_sum:,.2f}")
+        wb.close()
 
-    return brand_data
+    return {b: raw_totals[b] for b in brand_order if b in raw_totals}
 
 
-def _get_logo_width(logo_path, target_height=68, default_width=110):
+def _get_logo_width(logo_path, target_height=72, default_width=72):
     """Calculate scaled logo width preserving aspect ratio for target_height."""
     if not os.path.exists(logo_path):
         return default_width
@@ -1736,11 +1799,16 @@ def _get_logo_width(logo_path, target_height=68, default_width=110):
     return default_width
 
 
-def compose_html_body(brand_data, month_year, excel_path):
-    """Generate light/dark safe, mobile-friendly HTML email with Ekway logo and green theme."""
+def compose_html_body(brand_data, month_year, excel_paths, rules=None):
+    """Generate light/dark safe, mobile-friendly HTML email with DSL logo and DSL blue (#055EA7) theme."""
+    rules       = rules or _load_google_report_rules()
+    paths       = _normalize_excel_paths(excel_paths)
     grand_total = sum(brand_data.values())
     logo_width  = _get_logo_width(COMPANY_LOGO_PATH)
     has_logo    = os.path.exists(COMPANY_LOGO_PATH)
+    attachment_note = (
+        f"Workbooks attached ({len(paths)} files)." if len(paths) > 1 else "Workbook attached."
+    )
 
     CSS = """
         <style>
@@ -1749,60 +1817,69 @@ def compose_html_body(brand_data, month_year, excel_path):
             .email-wrapper{max-width:760px;margin:0 auto;background:#f1f5f9;}
             .card{background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 4px rgba(0,0,0,.05);}
             .header{background:#fff;padding:24px 28px 18px;border-bottom:1px solid #f1f5f9;}
-            .header-eyebrow{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#008D4D;margin-bottom:6px;}
+            .header-eyebrow{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#055EA7;margin-bottom:6px;}
             .header h1{font-size:21px;font-weight:700;color:#0f172a;margin-bottom:10px;letter-spacing:-.3px;line-height:1.25;}
             .badge-date{display:inline-block;padding:4px 11px;border-radius:4px;font-size:12px;font-weight:600;color:#334155;background-color:#f8fafc;border:1px solid #e2e8f0;margin-top:2px;}
             .logo-img{display:block;max-width:100%;height:auto;border:1px solid #e2e8f0;margin:0 auto;border-radius:8px;}
-            .accent-bar{height:3px;width:100%;background-color:#008D4D;font-size:0;line-height:0;}
+            .accent-bar{height:3px;width:100%;background-color:#055EA7;font-size:0;line-height:0;}
             .content{padding:22px 28px;}
-            .greeting-box{width:100%;background-color:#f8fafc;border-collapse:separate;border-spacing:0;border:1px solid #e2e8f0;border-left:3px solid #008D4D;border-radius:0 6px 6px 0;margin-bottom:20px;}
+            .greeting-box{width:100%;background-color:#f8fafc;border-collapse:separate;border-spacing:0;border:1px solid #e2e8f0;border-left:3px solid #055EA7;border-radius:0 6px 6px 0;margin-bottom:20px;}
             .greeting-td{padding:14px 16px;text-align:left;vertical-align:top;}
             .greeting-text-name{font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;}
             .greeting-text-msg{font-size:13px;color:#475569;line-height:1.5;word-wrap:break-word;overflow-wrap:break-word;}
             .section-label{margin-bottom:12px;}
-            .section-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#008D4D;vertical-align:middle;margin-right:8px;}
+            .section-label-spaced{margin-top:20px;margin-bottom:12px;}
+            .section-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#055EA7;vertical-align:middle;margin-right:8px;}
             .section-title{font-size:12px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:.5px;vertical-align:middle;}
             .table-wrap{border-radius:6px;overflow:hidden;border:1px solid #e2e8f0;}
             table.summary-table{width:100%;border-collapse:collapse;font-size:13px;}
-            table.summary-table thead tr{background-color:#008D4D;}
-            table.summary-table th{background-color:#008D4D;padding:11px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#ffffff;border-bottom:none;text-align:left;}
+            table.summary-table thead tr{background-color:#055EA7;}
+            table.summary-table th{background-color:#055EA7;padding:11px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#ffffff;border-bottom:none;text-align:left;}
             table.summary-table tr.row-odd td{background-color:#ffffff;}
             table.summary-table tr.row-even td{background-color:#f8fafc;}
             table.summary-table td{padding:12px 12px;color:#334155;border-bottom:1px solid #f1f5f9;vertical-align:middle;font-size:13px;}
             .sn-cell{color:#94a3b8;white-space:nowrap;font-variant-numeric:tabular-nums;}
             .name-cell{font-weight:600;color:#1e293b;}
             .amount-cell{text-align:right;font-weight:600;color:#0f172a;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .grand-total-row td{background-color:#ecfdf5 !important;border-top:2px solid #008D4D !important;border-bottom:none !important;padding:13px 12px;font-weight:700;}
+            .subtotal-row td{background-color:#f8fafc !important;border-top:1px solid #cbd5e1 !important;border-bottom:none !important;padding:11px 12px;font-weight:700;}
+            .subtotal-label{color:#334155;text-transform:uppercase;letter-spacing:.5px;font-size:11.5px;}
+            .subtotal-amount{text-align:right;color:#055EA7;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+            .grand-total-wrap{margin-top:18px;border-radius:6px;overflow:hidden;border:1px solid #bfdbfe;}
+            .grand-total-row td{background-color:#eff6ff !important;border-top:2px solid #055EA7 !important;border-bottom:none !important;padding:13px 12px;font-weight:700;}
             .grand-total-label{color:#0f172a;text-transform:uppercase;letter-spacing:.5px;font-size:12.5px;}
-            .grand-total-amount{text-align:right;color:#008D4D;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;}
+            .grand-total-amount{text-align:right;color:#055EA7;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;}
             .bottom-strip{padding:14px 28px;background-color:#fff;text-align:center;font-size:11px;color:#64748b;border-top:1px solid #f1f5f9;line-height:1.5;}
             .bottom-credit{color:#334155;font-weight:700;}
-            .bottom-credit span{color:#008D4D;}
+            .bottom-credit span{color:#055EA7;}
 
             /* Outlook Dark Mode ([data-ogsb] / [data-ogsc]) Overrides */
             [data-ogsb] .email-wrapper, [data-ogsc] .email-wrapper { background-color: #000000 !important; }
             [data-ogsb] .card, [data-ogsc] .card { background-color: #121212 !important; border-color: #262626 !important; }
             [data-ogsb] .header, [data-ogsc] .header { background-color: #121212 !important; border-bottom-color: #262626 !important; }
             [data-ogsc] .header h1 { color: #ffffff !important; }
-            [data-ogsc] .header-eyebrow { color: #34d399 !important; }
+            [data-ogsc] .header-eyebrow { color: #60a5fa !important; }
             [data-ogsb] .badge-date, [data-ogsc] .badge-date, .badge-date[data-ogsb], .badge-date[data-ogsc] { background-color: #1a1a1a !important; color: #f3f4f6 !important; border-color: #2e2e2e !important; }
             [data-ogsb] .logo-img, .logo-img[data-ogsb] { border-color: #262626 !important; }
-            [data-ogsb] .greeting-box, [data-ogsc] .greeting-box, .greeting-box[data-ogsb] { background-color: #161616 !important; border-color: #262626 !important; border-left: 3px solid #008D4D !important; }
+            [data-ogsb] .greeting-box, [data-ogsc] .greeting-box, .greeting-box[data-ogsb] { background-color: #161616 !important; border-color: #262626 !important; border-left: 3px solid #055EA7 !important; }
             [data-ogsc] .greeting-text-name { color: #ffffff !important; }
             [data-ogsc] .greeting-text-msg { color: #d1d5db !important; }
             [data-ogsc] .section-title { color: #ffffff !important; }
             [data-ogsb] .table-wrap, [data-ogsc] .table-wrap { border-color: #262626 !important; }
-            [data-ogsb] table.summary-table thead tr, [data-ogsb] table.summary-table th, table.summary-table th[data-ogsb] { background-color: #046c43 !important; color: #ffffff !important; border-bottom: none !important; }
+            [data-ogsb] table.summary-table thead tr, [data-ogsb] table.summary-table th, table.summary-table th[data-ogsb] { background-color: #044a85 !important; color: #ffffff !important; border-bottom: none !important; }
             [data-ogsb] table.summary-table tr.row-odd td, [data-ogsc] table.summary-table tr.row-odd td, tr.row-odd td[data-ogsb] { background-color: #121212 !important; border-bottom-color: #242424 !important; }
             [data-ogsb] table.summary-table tr.row-even td, [data-ogsc] table.summary-table tr.row-even td, tr.row-even td[data-ogsb] { background-color: #181818 !important; border-bottom-color: #242424 !important; }
             [data-ogsc] .name-cell, [data-ogsc] .amount-cell { color: #ffffff !important; }
             [data-ogsc] .sn-cell { color: #9ca3af !important; }
-            [data-ogsb] .grand-total-row td, [data-ogsc] .grand-total-row td, .grand-total-row td[data-ogsb] { background-color: #092216 !important; border-top: 2px solid #008D4D !important; border-bottom: none !important; }
+            [data-ogsb] .subtotal-row td, [data-ogsc] .subtotal-row td, .subtotal-row td[data-ogsb] { background-color: #161b22 !important; border-top: 1px solid #2e3744 !important; border-bottom: none !important; }
+            [data-ogsc] .subtotal-label { color: #d1d5db !important; }
+            [data-ogsc] .subtotal-amount { color: #60a5fa !important; }
+            [data-ogsb] .grand-total-wrap, [data-ogsc] .grand-total-wrap { border-color: #1e3a5f !important; }
+            [data-ogsb] .grand-total-row td, [data-ogsc] .grand-total-row td, .grand-total-row td[data-ogsb] { background-color: #0a1d33 !important; border-top: 2px solid #055EA7 !important; border-bottom: none !important; }
             [data-ogsc] .grand-total-label { color: #ffffff !important; }
-            [data-ogsc] .grand-total-amount { color: #34d399 !important; }
+            [data-ogsc] .grand-total-amount { color: #60a5fa !important; }
             [data-ogsb] .bottom-strip, [data-ogsc] .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top-color: #262626 !important; }
             [data-ogsc] .bottom-credit { color: #e5e7eb !important; }
-            [data-ogsc] .bottom-credit span { color: #34d399 !important; }
+            [data-ogsc] .bottom-credit span { color: #60a5fa !important; }
 
             /* Standard Dark Mode Adjustments */
             @media (prefers-color-scheme: dark) {
@@ -1811,25 +1888,29 @@ def compose_html_body(brand_data, month_year, excel_path):
                 .card { background-color: #121212 !important; border: 1px solid #262626 !important; }
                 .header { background-color: #121212 !important; border-bottom: 1px solid #262626 !important; }
                 .header h1 { color: #ffffff !important; }
-                .header-eyebrow { color: #34d399 !important; }
+                .header-eyebrow { color: #60a5fa !important; }
                 .badge-date { background-color: #1a1a1a !important; color: #f3f4f6 !important; border: 1px solid #2e2e2e !important; }
                 .logo-img { border: 1px solid #262626 !important; }
-                .greeting-box { background-color: #161616 !important; border: 1px solid #262626 !important; border-left: 3px solid #008D4D !important; }
+                .greeting-box { background-color: #161616 !important; border: 1px solid #262626 !important; border-left: 3px solid #055EA7 !important; }
                 .greeting-text-name { color: #ffffff !important; }
                 .greeting-text-msg { color: #d1d5db !important; }
                 .section-title { color: #ffffff !important; }
                 .table-wrap { border: 1px solid #262626 !important; }
-                table.summary-table thead tr, table.summary-table th { background-color: #046c43 !important; color: #ffffff !important; border-bottom: none !important; }
+                table.summary-table thead tr, table.summary-table th { background-color: #044a85 !important; color: #ffffff !important; border-bottom: none !important; }
                 table.summary-table tr.row-odd td { background-color: #121212 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
                 table.summary-table tr.row-even td { background-color: #181818 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
                 .name-cell, .amount-cell { color: #ffffff !important; }
                 .sn-cell { color: #9ca3af !important; }
-                .grand-total-row td { background-color: #092216 !important; border-top: 2px solid #008D4D !important; border-bottom: none !important; }
+                .subtotal-row td { background-color: #161b22 !important; border-top: 1px solid #2e3744 !important; border-bottom: none !important; }
+                .subtotal-label { color: #d1d5db !important; }
+                .subtotal-amount { color: #60a5fa !important; }
+                .grand-total-wrap { border: 1px solid #1e3a5f !important; }
+                .grand-total-row td { background-color: #0a1d33 !important; border-top: 2px solid #055EA7 !important; border-bottom: none !important; }
                 .grand-total-label { color: #ffffff !important; }
-                .grand-total-amount { color: #34d399 !important; }
+                .grand-total-amount { color: #60a5fa !important; }
                 .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top: 1px solid #262626 !important; }
                 .bottom-credit { color: #e5e7eb !important; }
-                .bottom-credit span { color: #34d399 !important; }
+                .bottom-credit span { color: #60a5fa !important; }
             }
 
             /* Mobile Responsive Styles */
@@ -1839,7 +1920,7 @@ def compose_html_body(brand_data, month_year, excel_path):
                 .card { border-radius: 6px !important; }
                 .header { padding: 18px 16px 14px !important; }
                 .header h1 { font-size: 17px !important; }
-                .logo-img { width: 60px !important; height: auto !important; }
+                .logo-img { width: 58px !important; height: auto !important; }
                 .content { padding: 16px 14px !important; }
                 .greeting-box { margin-bottom: 18px !important; }
                 .greeting-td { padding: 12px 14px !important; }
@@ -1851,9 +1932,15 @@ def compose_html_body(brand_data, month_year, excel_path):
             }
         </style>"""
 
+    brand_display_names = {}
+    multi_groups = set(rules.get("multi_brand_groups", ()))
+    for grp_name, raw_brands in rules.get("brand_groups", ()):
+        if grp_name in multi_groups:
+            brand_display_names[grp_name] = " | ".join(raw_brands)
+
     rows_html = ""
     for idx, (brand, val) in enumerate(brand_data.items(), start=1):
-        display_brand = "DANA | SVL | SVL CLUTCH" if brand == "3BS" else brand
+        display_brand = brand_display_names.get(brand, brand)
         row_class = "row-even" if idx % 2 == 0 else "row-odd"
         rows_html += f"""
                     <tr class="{row_class}">
@@ -1866,7 +1953,7 @@ def compose_html_body(brand_data, month_year, excel_path):
     if has_logo:
         logo_td_html = f"""
                 <td style="vertical-align: middle; text-align: right; width: {logo_width + 8}px;">
-                    <img src="cid:logo_img" alt="Ekway Logo" class="logo-img" width="{logo_width}" style="display:block; max-width:100%; height:auto; margin:0 auto; border-radius:8px;">
+                    <img src="cid:logo_img" alt="DSL Logo" class="logo-img" width="{logo_width}" style="display:block; max-width:100%; height:auto; margin:0 auto; border-radius:8px;">
                 </td>"""
 
     html = f"""<!DOCTYPE html>
@@ -1876,7 +1963,7 @@ def compose_html_body(brand_data, month_year, excel_path):
     <meta name="viewport" content="width=device-width,initial-scale=1.0">
     <meta name="color-scheme" content="light dark">
     <meta name="supported-color-schemes" content="light dark">
-    <title>EKWAY BRANDWISE DISCOUNT REPORT &mdash; {month_year}</title>
+    <title>DSL BRANDWISE DISCOUNT REPORT &mdash; {month_year}</title>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     {CSS}
 </head>
@@ -1893,7 +1980,7 @@ def compose_html_body(brand_data, month_year, excel_path):
             <tr>
                 <td style="vertical-align: middle; padding-right: 12px;">
                     <div class="header-eyebrow">Auto Parts Division</div>
-                    <h1>EKWAY BRANDWISE DISCOUNT REPORT</h1>
+                    <h1>DSL BRANDWISE DISCOUNT REPORT</h1>
                     <span class="badge-date">
                         &#128197; {month_year}
                     </span>
@@ -1907,7 +1994,7 @@ def compose_html_body(brand_data, month_year, excel_path):
             <tr>
                 <td class="greeting-td">
                     <div class="greeting-text-name">Dear Team,</div>
-                    <div class="greeting-text-msg">Please find below the brand-wise summary for <strong>{month_year}</strong>. Workbook attached.</div>
+                    <div class="greeting-text-msg">Please find below the brand-wise summary for <strong>{month_year}</strong>. {attachment_note}</div>
                 </td>
             </tr>
         </table>
@@ -1978,8 +2065,9 @@ def _get_email_recipients():
     return to_recipients, cc_recipients
 
 
-def send_via_outlook(excel_path, brand_data, month_year):
+def send_via_outlook(excel_paths, brand_data, month_year, rules=None):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL")
+    paths = _normalize_excel_paths(excel_paths)
     to_recipients, cc_recipients = _get_email_recipients()
     import win32com.client
     print(f"[{sys.argv[0]}] Connecting to Outlook Application COM interface...")
@@ -1988,8 +2076,8 @@ def send_via_outlook(excel_path, brand_data, month_year):
     mail.To = "; ".join(to_recipients)
     if cc_recipients:
         mail.CC = "; ".join(cc_recipients)
-    mail.Subject = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
-    mail.HTMLBody = compose_html_body(brand_data, month_year, excel_path)
+    mail.Subject = f"DSL - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
+    mail.HTMLBody = compose_html_body(brand_data, month_year, paths, rules=rules)
     if os.path.exists(COMPANY_LOGO_PATH):
         logo_att = mail.Attachments.Add(os.path.abspath(COMPANY_LOGO_PATH))
         try:
@@ -1998,19 +2086,21 @@ def send_via_outlook(excel_path, brand_data, month_year):
             )
         except Exception:
             pass
-    mail.Attachments.Add(os.path.abspath(excel_path))
-    print(f"[{sys.argv[0]}] Dispatching email via Outlook desktop client...")
+    for excel_path in paths:
+        mail.Attachments.Add(os.path.abspath(excel_path))
+    print(f"[{sys.argv[0]}] Dispatching email via Outlook desktop client ({len(paths)} attachment(s))...")
     mail.Send()
     print("SUCCESS: Email sent via Outlook client.")
 
 
-def send_via_smtp(excel_path, brand_data, month_year):
+def send_via_smtp(excel_paths, brand_data, month_year, rules=None):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
+    paths = _normalize_excel_paths(excel_paths)
     to_recipients, cc_recipients = _get_email_recipients()
     all_recipients = to_recipients + cc_recipients
     print(f"[{sys.argv[0]}] Connecting to SMTP Server: {SMTP_SERVER}:{SMTP_PORT}...")
     msg = MIMEMultipart("related")
-    msg["Subject"] = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
+    msg["Subject"] = f"DSL - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     msg["From"]    = SMTP_USER
     msg["To"]      = ", ".join(to_recipients)
     if cc_recipients:
@@ -2018,46 +2108,57 @@ def send_via_smtp(excel_path, brand_data, month_year):
 
     msg_alt = MIMEMultipart("alternative")
     msg.attach(msg_alt)
-    msg_alt.attach(MIMEText(compose_html_body(brand_data, month_year, excel_path), "html"))
+    msg_alt.attach(MIMEText(compose_html_body(brand_data, month_year, paths, rules=rules), "html"))
 
     if os.path.exists(COMPANY_LOGO_PATH):
+        logo_ext = os.path.splitext(COMPANY_LOGO_PATH)[1].lstrip(".").lower()
+        logo_subtype = "jpeg" if logo_ext in ("jpg", "jpeg") else (logo_ext or "png")
         with open(COMPANY_LOGO_PATH, "rb") as img_f:
-            logo_part = MIMEImage(img_f.read(), _subtype="png")
+            logo_part = MIMEImage(img_f.read(), _subtype=logo_subtype)
         logo_part.add_header("Content-ID", "<logo_img>")
-        logo_part.add_header("Content-Disposition", "inline", filename="ekway_logo.png")
+        logo_part.add_header("Content-Disposition", "inline", filename=os.path.basename(COMPANY_LOGO_PATH))
         msg.attach(logo_part)
 
-    part = MIMEBase("application", "octet-stream")
-    with open(excel_path, "rb") as f:
-        part.set_payload(f.read())
-    encoders.encode_base64(part)
-    part.add_header("Content-Disposition", f'attachment; filename="{os.path.basename(excel_path)}"')
-    msg.attach(part)
+    for excel_path in paths:
+        part = MIMEBase("application", "octet-stream")
+        with open(excel_path, "rb") as f:
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", f'attachment; filename="{os.path.basename(excel_path)}"')
+        msg.attach(part)
 
-    server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
-    server.starttls()
+    if SMTP_PORT == 465:
+        server = smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=60, context=ssl.create_default_context())
+    else:
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=60)
+        server.starttls(context=ssl.create_default_context())
     server.login(SMTP_USER, SMTP_PASSWORD)
-    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
+    server.sendmail(SMTP_USER, all_recipients, msg.as_bytes())
     server.quit()
-    print("SUCCESS: Email sent via SMTP.")
+    print(f"SUCCESS: Email sent via SMTP ({len(paths)} attachment(s)).")
 
 
-def send_email_report(excel_path):
-    filename   = os.path.basename(excel_path)
+def send_email_report(excel_paths, rules=None):
+    paths = [p for p in _normalize_excel_paths(excel_paths) if os.path.exists(p) and os.path.getsize(p) > 0]
+    if not paths:
+        raise FileNotFoundError("No valid Excel reports available to email.")
+
+    filename   = os.path.basename(paths[0])
     match      = re.search(r"REPORT - ([^.]+)", filename)
     month_year = match.group(1).strip() if match else "Selected Month"
 
     try:
-        brand_data = aggregate_brand_deductions(excel_path)
+        rules = rules or _load_google_report_rules()
+        brand_data = aggregate_brand_deductions(paths, rules=rules)
 
         if EMAIL_METHOD.lower() == "outlook":
             try:
-                send_via_outlook(excel_path, brand_data, month_year)
+                send_via_outlook(paths, brand_data, month_year, rules=rules)
             except Exception as outlook_err:
                 print(f"Warning: Outlook dispatch failed ({outlook_err}). Falling back to SMTP...")
-                send_via_smtp(excel_path, brand_data, month_year)
+                send_via_smtp(paths, brand_data, month_year, rules=rules)
         else:
-            send_via_smtp(excel_path, brand_data, month_year)
+            send_via_smtp(paths, brand_data, month_year, rules=rules)
 
     except Exception as e:
         print(f"Error executing email pipeline: {e}")
@@ -2128,61 +2229,79 @@ def main():
         # Load live Google Sheets calculation rules once (BRAND_MASTER Discount % + SETTINGS)
         report_rules = _load_google_report_rules()
 
-        # Step 3: Sales Processing (Level 1)
-        sales_processed_path = os.path.join(WORK_DIR, "Ekway Sales Details Processed.xlsx")
-        success = run_sales_processing(target_sales_path, sales_processed_path, rules=report_rules)
-        if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
-            log("Error: Sales processing failed! Sales report was not generated. Pipeline aborted.")
-            return
-
-        # Step 4: Credit Notes Processing (Level 2 Part 1)
-        cn_processed_path = os.path.join(WORK_DIR, "Ekway Credit Notes Details Processed.xlsx")
+        # Step 3: Credit Notes Processing (Level 2 Part 1 - shared across all brand reports)
+        cn_processed_path = os.path.join(WORK_DIR, f"{dept_tag} Credit Notes Details Processed.xlsx")
         success = run_credit_notes_processing(target_cn_path, cn_processed_path)
         if not success or not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
             log("Error: Credit Notes processing failed! Credit report was not generated. Pipeline aborted.")
             return
 
-        # Step 5: Returns application (Level 2 Part 2)
-        if not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
-            log("Error: Sales report must be generated before making the final report! Pipeline aborted.")
-            return
-        if not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
-            log("Error: Credit report must be generated before making the final report! Pipeline aborted.")
-            return
+        # Step 4: Preload raw Sales DataFrame once and process each brand group into its own workbook
+        log(f"Loading raw sales data once from '{target_sales_path}'...")
+        wb_probe = openpyxl.load_workbook(target_sales_path, read_only=True)
+        raw_sheet_name = next(
+            (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb_probe.sheetnames),
+            wb_probe.sheetnames[0],
+        )
+        wb_probe.close()
+        preloaded_sales_df = pd.read_excel(target_sales_path, sheet_name=raw_sheet_name)
 
-        user_filename = run_returns_processing(cn_processed_path, sales_processed_path, rules=report_rules)
-        if not user_filename or not os.path.exists(user_filename) or os.path.getsize(user_filename) == 0:
-            log("Error: Returns application failed! Final report was not generated. Pipeline aborted.")
-            return
+        import convert_to_sap_dtw
+        generated_files = []
+        for group_tuple in report_rules["brand_groups"]:
+            prefix = group_tuple[0]
+            single_group = [group_tuple]
+            sales_processed_path = os.path.join(WORK_DIR, f"{prefix} Sales Details Processed.xlsx")
+            success = run_sales_processing(
+                target_sales_path,
+                sales_processed_path,
+                rules=report_rules,
+                brand_groups=single_group,
+                preloaded_df=preloaded_sales_df,
+                raw_sheet_name=raw_sheet_name,
+            )
+            if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
+                log(f"Error: Sales processing failed for {prefix}!")
+                return
+
+            user_filename = run_returns_processing(
+                cn_processed_path,
+                sales_processed_path,
+                rules=report_rules,
+                brand_groups=single_group,
+            )
+            if not user_filename or not os.path.exists(user_filename) or os.path.getsize(user_filename) == 0:
+                log(f"Error: Returns application failed for {prefix}!")
+                return
+
+            try:
+                log(f"Embedding SAP B1 DTW sheets (Sheet, H, D) into '{user_filename}'...")
+                dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
+                    user_filename,
+                    posting_date=dt.now().date(),
+                    insert_after="ADD DIS",
+                )
+                log(
+                    f"[{prefix}] Embedded {dtw_summary['total_records']} SAP DTW records "
+                    f"(ADD VALUE={dtw_summary['total_add_value']:,.2f}, "
+                    f"UnitPrice W/O VAT={dtw_summary['total_wo_rounded']:,.2f})."
+                )
+            except Exception as sap_err:
+                log(f"Error embedding SAP B1 DTW sheets for {prefix}: {sap_err}")
+                return
+            generated_files.append(user_filename)
 
         # Step 6: Cleanup raw temporary files
         run_workspace_cleanup()
-
-        # Step 6b: Append SAP B1 DTW Upload sheets (Sheet, H, D) right after ADD DIS
-        try:
-            import convert_to_sap_dtw
-            log(f"Embedding SAP B1 DTW sheets (Sheet, H, D) into '{user_filename}'...")
-            dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
-                user_filename,
-                posting_date=dt.now().date(),
-                insert_after="ADD DIS",
-            )
-            log(
-                f"Embedded {dtw_summary['total_records']} SAP DTW records "
-                f"(ADD VALUE={dtw_summary['total_add_value']:,.2f}, "
-                f"UnitPrice W/O VAT={dtw_summary['total_wo_rounded']:,.2f})."
-            )
-        except Exception as sap_err:
-            log(f"Error embedding SAP B1 DTW sheets: {sap_err}")
-            return
+        valid_reports = [p for p in generated_files if p and os.path.exists(p) and os.path.getsize(p) > 0]
         
         # Step 7: Send report email
         try:
-            if user_filename and os.path.exists(user_filename) and os.path.getsize(user_filename) > 0:
-                log(f"Dispatching report email for: {user_filename}...")
-                send_email_report(user_filename)
+            if valid_reports:
+                log(f"Dispatching report email for {len(valid_reports)} report(s)...")
+                send_email_report(valid_reports, rules=report_rules)
             else:
-                log("Error: Final report was not generated or is empty. Email will not be sent.")
+                log("Error: No final reports were generated or files are empty. Email will not be sent.")
         except Exception as email_err:
             log(f"Warning: Email pipeline failed: {email_err}")
             

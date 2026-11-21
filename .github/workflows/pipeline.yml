@@ -49,5 +49,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dsl-discount-reports
-          path: reports/*BRANDWISE DISCOUNT REPORT - *.xlsx
+          path: reports/* - BRAND DISCOUNT REPORT - *.xlsx
           if-no-files-found: error

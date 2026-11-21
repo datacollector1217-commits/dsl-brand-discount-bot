@@ -1,13 +1,15 @@
-# Ekway Brandwise Discount Report Automation: Steps Recorder & Process Guide
+# DSL Brand Discount Report Automation: Steps Recorder & Process Guide
 
-This document presents a step-by-step walkthrough of the **Ekway Brandwise Discount Report Automation** pipeline, formatted as a "Steps Recorder" layout. It includes structural flowcharts, code snippets, and embedded screenshots capturing the live process in action.
+This document presents a step-by-step walkthrough of the **DSL Brand Discount Report Automation** pipeline (`DSL - Auto Parts`), formatted as a "Steps Recorder" layout. It includes flowcharts, live code snippets, and walkthrough references covering portal extraction, per-brand workbook generation, strict no-fallback Google Sheets master lookups, and SAP Business One DTW output.
 
 ---
 
 ## 📌 Context and Responsibilities
 *   **Prepared by**: Auto Parts Department Coordinator
 *   **Delivered to**: Credit Department
-*   **Baseline Period**: MAY 2026
+*   **Department**: `DSL - Auto Parts` (`value="Spares"`, tag `"DSL"`)
+*   **Master Sheet**: `DSL SAP B1 MASTER DATA` (`19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`)
+*   **Active Brand Groups (Live from `BRAND_MASTER`)**: `GABRIEL`, `GOGO`, `KLN FILTERS` *(excludes `KLN`)*, `LUK`, `LUMAX`, `MERITOR` (`MERITOR` + `MERITOR CLUTCH`), `RDH`
 
 ---
 
@@ -15,12 +17,13 @@ This document presents a step-by-step walkthrough of the **Ekway Brandwise Disco
 
 ```mermaid
 flowchart TD
-    Start([Start Pipeline]) --> P1["Phase 1: Raw Data Acquisition<br/>(Downloads Sales & CN reports into .tmp_work via Selenium)"]
-    P1 --> P2["Phase 2: Sales Processing & Grouping<br/>(Sorts chronologically, fetches Discount % from Google Sheets, applies exclusions)"]
-    P2 --> P3["Phase 3: Credit Note Deductions<br/>(Matches CN ESR returns, flags partial return rows in Red)"]
-    P3 --> P4["Phase 4: Consolidation & SAP B1 DTW Export<br/>(Builds ADD DIS in reports/, embeds visible Sheet, H, D tabs from Google Sheets)"]
-    P4 --> P5["Phase 5: Validation & Email Notification<br/>(Verifies report integrity and sends email via SMTP/Outlook)"]
-    P5 --> End([End Pipeline])
+    Start([Start Pipeline]) --> P1["Phase 1: Raw Data Acquisition<br/>(Downloads DSL Sales & CN into .tmp_work via Selenium)"]
+    P1 --> P2["Phase 2: Credit Note Filtering<br/>(Filters DSR & ESR returns, builds shared Sheet1 lookup)"]
+    P2 --> P3["Phase 3: Single-Pass Raw Load & Live Master Validation<br/>(Reads Google Sheets, enforces strict no-fallback guardrails)"]
+    P3 --> P4["Phase 4: Per-Brand Sales, Exclusions & Return Deductions<br/>(Builds lightweight workbooks for each active BRAND_MASTER group)"]
+    P4 --> P5["Phase 5: SAP B1 DTW Export<br/>(Embeds visible Sheet, 218-col H & 171-col D with per-brand Warehouse S03/S04)"]
+    P5 --> P6["Phase 6: Cleanup & Email Notification<br/>(Cleans .tmp_work and dispatches finalized report)"]
+    P6 --> End([End Pipeline])
 ```
 
 ---
@@ -28,8 +31,8 @@ flowchart TD
 ## 📸 Step-by-Step Steps Recorder Walkthrough
 
 ### Step 1: Triggering the Pipeline Execution
-*   **User Action**: The Auto Parts Department Coordinator double-clicks the `run_all.bat` launcher in the root directory.
-*   **System Action**: Cleans temporary working files (`.tmp_work`, stale processed files) and launches [src/fully_automated_bot.py](../src/fully_automated_bot.py).
+*   **User Action**: The Auto Parts Department Coordinator double-clicks `run_all.bat` (or runs `python src/fully_automated_bot.py --month 10 --year 2026`).
+*   **System Action**: Cleans temporary working files (`.tmp_work`) and launches [src/fully_automated_bot.py](../src/fully_automated_bot.py).
 
 **Screenshot**:
 *(Screenshot reference: `terminal_run_screenshot.png` — `Execution logs showing successful pipeline run`)*
@@ -43,13 +46,15 @@ pause
 
 ---
 
-### Step 2: Browser Setup and Portal Login
-*   **User Action**: None (Automated).
-*   **System Action**: Starts Selenium WebDriver with custom download directories and logs into the DSL MIS Portal.
+### Step 2: Browser Setup and DSL MIS Portal Login
+*   **User Action**: None (Automated, headless by default; pass `--headful` to watch visibly).
+*   **System Action**: Starts Selenium Chrome WebDriver with custom download directory `.tmp_work\Temp_Downloads` and logs into the DSL MIS Portal.
 
 **Key Code Snippet**:
 ```python
 chrome_options = Options()
+if headless:
+    chrome_options.add_argument("--headless=new")
 chrome_options.add_argument("--start-maximized")
 prefs = {"download.default_directory": ABS_DOWNLOAD_DIR, "download.prompt_for_download": False}
 chrome_options.add_experimental_option("prefs", prefs)
@@ -63,9 +68,9 @@ driver.get("https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login")
 
 ---
 
-### Step 3: Navigating and Downloading Sales Details Raw Report
+### Step 3: Navigating and Downloading DSL Sales Details Raw Report
 *   **User Action**: None (Automated).
-*   **System Action**: Navigates to the "Invoice Wise Sales Details" report page. Selects department `Ekway`, sets the start/end dates to the previous month dynamically, and downloads `EKWAY_Sales_Raw.xlsx`.
+*   **System Action**: Navigates to **"Invoice Wise Sales Details"**, selects **`DSL - Auto Parts`** (`value="Spares"`), sets start/end dates dynamically to the previous month (or `--month`/`--year`), and saves `DSL_Sales_Raw.xlsx` (`DSL Sales Details - Spares`).
 
 **Screenshots**:
 
@@ -73,128 +78,134 @@ driver.get("https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login")
 
 *(Screenshot reference: `dsl_portal_sales.png` — `DSL MIS Portal Invoice Wise Sales parameters and data table`)*
 
-
 **APEX Selection Code Snippet**:
 ```python
-# Set values using APEX API instantly
-driver.execute_script(f"apex.item('P179_DEP').setValue('Ekway', null, true);")
+DEPARTMENTS = [{"name": "DSL - Auto Parts", "tag": "DSL", "value": "Spares"}]
+_set_apex_select_value(driver, "P179_DEP", "Spares", "DSL - Auto Parts")
 driver.execute_script(f"apex.item('P179_STDATE').setValue('{START_DATE}');")
 driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
 ```
 
 ---
 
-### Step 4: Navigating and Downloading Credit Notes Raw Report
+### Step 4: Navigating and Downloading DSL Credit Notes Raw Report
 *   **User Action**: None (Automated).
-*   **System Action**: Redirects back to the APEX home page, navigates to "Credit Notes Detail Report - Dealer-Wise", sets parameters for `Ekway` and date range, and downloads `EKWAY_Credit_Notes_Raw.xlsx`.
+*   **System Action**: Returns to the APEX home page, opens **"Credit Notes Detail Report - Dealer-Wise"**, selects **`DSL - Auto Parts`** (`value="Spares"`) with the same date range, and saves `DSL_Credit_Notes_Raw.xlsx`.
 
 **Screenshot**:
 *(Screenshot reference: `dsl_portal_credit_notes.png` — `DSL MIS Portal Credit Notes Details parameter table`)*
 
 ---
 
-### Step 5: Chronological Sorting, Brand Filtering & Pure Sales (`IN + CN`)
+### Step 5: Filtering Credit Notes (`DSR` / `ESR`) Once for All Brands
 *   **User Action**: None (Automated).
-*   **System Action**: Loads raw sales data into memory, sorts rows by `Docdate` oldest-to-newest, extracts `Doctype == "CN"` into `CN`, and keeps strictly `Doctype == "IN"` invoices for detail rows on `BI TVS`, `3BS`, and `WABCO` (no `CN` document numbers appear in the final report). Meanwhile, both `IN` and `CN` rows are summed per customer and brand group (`IN + CN` pure sales) to populate `TOTAL SALE` and evaluate the 100,000 threshold.
+*   **System Action**: Reads `DSL_Credit_Notes_Raw.xlsx` (`DSL Sales Return Details - Spar`), retains rows where `CUS. REF. NO.` starts with **`"DSR"`** or **`"ESR"`**, resizes table `dsl_sales_return_details_spar`, and builds a shared pivot summary (`Sheet1`) mapping each `REFERENCE INVOICE` to its summed return value.
 
-**Key Code Snippet**:
+---
+
+### Step 6: Loading Live Google Sheets Master Data & Strict No-Fallback Check
+*   **User Action**: None (Automated).
+*   **System Action**: Fetches `SPO_CODES`, `BRAND_MASTER` (including `Discount %`, `Min Sales Threshold`, and per-brand `Warehouse Code` `S03`/`S04`), `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS` (`CASH_DISCOUNT_RATES = NONE`), and `SAP_SETTINGS` from Google Sheet `19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`.
+*   **Hard Abort Rule**: Immediately raises `ValueError` and stops the run if `WAREHOUSE_CODE` or `COSTING_CODE_5` is set in `SAP_SETTINGS`, if any target brand lacks `Warehouse Code`, `Discount %`, or `Min Sales Threshold` in `BRAND_MASTER`, or if `EXCLUDED_CUSTOMERS`/`EXCLUDED_SPO` tabs are missing.
+
+---
+
+### Step 7: Single-Pass Raw Load & Per-Brand Lightweight Extraction
+*   **User Action**: None (Automated).
+*   **System Action**: Loads `DSL Sales Details - Spares` into memory **once**, normalizes DSL column headers (`Cus. code`→`Cus.code`, `Rep.`→`Rep`, `Line Amount Without VAT.`→`Lineamntwithoutvat`, `Line VAT. Amnt.`→`Line Vat Amnt`, `Line Amount With VAT`→`Lineamntwithvat`), and extracts each configured brand group into its own fresh workbook (~130 KB–460 KB):
+    *   `GABRIEL` (`75,000` / `5%` / `S03`)
+    *   `GOGO` (`75,000` / `10%` / `S03`)
+    *   `KLN FILTERS` (`10,000` / `5%` / `S04` — strictly `KLN FILTERS` only, excluding raw brand `KLN`)
+    *   `LUK` (`LUK CLUTCH D/C`, `100,000` / `10%` / `S03`)
+    *   `LUMAX` (`50,000` / `5%` / `S03`)
+    *   `MERITOR` (`MERITOR` + `MERITOR CLUTCH` combined, `100,000` / `5%` / `S03`, 13th green `BRAND` column)
+    *   `RDH` (`50,000` / `5%` / `S03`)
+
+**Key Code Snippet (100% Live from Google Sheets `BRAND_MASTER`)**:
 ```python
-# Date Sorting
-data_rows.sort(key=lambda x: parse_date(x.get("Docdate")))
-
-# Separation and Brand Filtering (IN-only for detail Docnums; IN + CN for pure brand sales totals)
-allowed_brands = ["BI TVS", "DANA", "SVL", "SVL CLUTCH", "WABCO"]
-brand_rows = [r for r in in_rows if r.get("Brand") in allowed_brands]
-brand_sales_rows = [r for r in data_rows if r.get("Doctype") in ("IN", "CN") and r.get("Brand") in allowed_brands]
+report_rules = _load_google_report_rules()  # Loads brand_groups, brand_warehouses, multi_brand_groups live
+for group_tuple in report_rules["brand_groups"]:
+    prefix = group_tuple[0]
+    ...
 ```
 
 ---
 
-### Step 6: Checking Exclusions and Populating Exclusions Log (`NON ARCH` Sheet)
+### Step 8: Enforcing Exclusion Priority & Populating `NON ARCH`
 *   **User Action**: None (Automated).
-*   **System Action**: Filters out excluded accounts. Accounts whose net (`IN + CN`) pure brand sales total is negative or under LKR 100,000, excluded customer codes (`ELCA10008`, `ELCA11384`, `ELCA11386`, `ELCA11404`), rep code `E31`, or invoices carrying an already-applied discount (`> 0%` other than `5%` or `7.5%`) are logged in `NON ARCH` (`CN`-only negative dealers with no `IN` rows do not appear in the final sheets).
+*   **System Action**: Evaluates every `Doctype == "IN"` invoice in strict priority order using live reasons from Google Sheets and net (`IN + CN`) pure brand sales for the threshold check:
 
 **Key Exclusions Code Snippet**:
 ```python
-if c_code in excluded_custs or rep == "E31":
-    reason = "Excluded Customer/Rep"
-elif cust_sales_totals.get((c_code, brand_group), 0.0) < 100000.0:
-    reason = "Below Threshold"
-elif disc_pct > 0.0 and disc_pct not in [5.0, 7.5]:
+if c_code in excluded_custs:
+    reason = excluded_cust_reasons.get(c_code, "Excluded Customer")
+elif rep in excluded_reps:
+    reason = excluded_rep_reasons.get(rep, "Excluded SPO")
+elif disc_pct > 0.0 and disc_pct not in cash_discount_rates:
     reason = "Already Discounted"
+elif disc_pct < 0.0:
+    reason = "Negative Discount"
+elif clean_total_sale < brand_min_threshold:
+    reason = "Below Threshold"
 ```
+*(Because `EXCLUDED_SPO` is checked before `Discount% < 0`, excluded rep `A103` is always labeled `Excluded SPO` rather than `Negative Discount`. Because `CASH_DISCOUNT_RATES` is `NONE`, already-discounted invoices such as `5%` are excluded as `Already Discounted`.)*
 
 ---
 
-### Step 7: Filtering credit note ESR returns
+### Step 9: Applying Return Deductions (`Sheet1`) & Isolating `FULL GRN`
+*   **User Action**: None (Automated in pure Python via `openpyxl`, no Excel COM required).
+*   **System Action**:
+    *   Matches `Docnum` against `Sheet1` from Step 5.
+    *   **Partial Returns (`GROSS AMNT - CN_Value > 0`)**: Keeps row on brand sheet, updates `GROSS AMNT` to remaining balance, formats row text **Red** (`#FF0000`), formats `GROSS AMNT` **Green** (`#008000`), and recalculates `ADD VALUE` (`=J{row}*K{row}`).
+    *   **Full / Over-Returns (`GROSS AMNT - CN_Value <= 0`)**: Removes row from brand sheet and appends it to hidden `FULL GRN` with remaining return credit recorded.
+
+**Screenshots (Illustrative Output Layout)**:
+*(Screenshot reference: `bi_tvs_screenshot.png` — `Brand detail sheet highlighting matched partial return rows in red`)*
+
+*(Screenshot reference: `full_grn_screenshot.png` — `FULL GRN sheet isolating fully returned invoices`)*
+
+---
+
+### Step 10: Building `ADD DIS`, Hiding Supporting Tabs & Saving Per-Brand Workbooks
 *   **User Action**: None (Automated).
-*   **System Action**: Reads `EKWAY_Credit_Notes_Raw.xlsx`, filters rows where the customer reference starts with `"ESR"`, groups them by reference invoice, and generates a pivot lookup sheet `Sheet1` mapping invoice integers to their total return values.
+*   **System Action**: Creates `ADD DIS` (Red tab `#FF0000`, active sheet focused on `A1`), auto-fits column widths, hides all **7** supporting tabs (`DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `<BRAND>`, `NON ARCH`, `FULL GRN`), and saves each report to `reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`.
+
+**Screenshot (Illustrative `ADD DIS` Layout)**:
+*(Screenshot reference: `excel_real_screenshot.png` — `ADD DIS worksheet showing formatted figures`)*
 
 ---
 
-### Step 8: Visible Excel Return Matching & VLOOKUP Deduction
-*   **User Action**: Watch the Excel screen updates (live presentation).
-*   **System Action**: Launches Microsoft Excel visibly. Maximizes the window view, activates the brand worksheets, selects matched invoices row-by-row, and writes the `VLOOKUP` formula into the `GROSS AMNT` cell to deduct return credits. It formats matched rows in red and gross balances in green bold.
+### Step 11: Embedding SAP B1 DTW Upload Tabs (`Sheet`, `H`, `D`)
+*   **User Action**: Open the finished brand workbooks in `reports/`.
+*   **System Action**: Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after="ADD DIS")`) on each brand report to insert:
+    *   **`Sheet`** (Visible): Working lookup table (`freeze_panes = "A2"`).
+    *   **`H`** (Visible): 218-column `ORIN` header template (`Series = 113`, `NumAtCard = <Docnum> <pct>%  ADD BRAND WISE <MONTH>`, `SalesPersonCode` from `SPO_CODES`).
+    *   **`D`** (Visible): 171-column `RIN1` lines template (`UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` and `COGSCostingCode5` set strictly from each brand's `BRAND_MASTER` Column I: `S04` for `KLN FILTERS`, `S03` for `GOGO`/`GABRIEL`/`LUK`/`MERITOR`/`LUMAX`/`RDH`).
 
-**Screenshot**:
-*(Screenshot reference: `bi_tvs_screenshot.png` — `Excel BI TVS Sheet highlighting matched return rows in red`)*
-
-**Live Excel VLOOKUP & Window Maximize Code Snippets**:
-```python
-# Maximize Excel view
-excel = win32com.client.Dispatch("Excel.Application")
-excel.Visible = True
-excel.WindowState = -4137 # xlMaximized
-
-# Write VLOOKUP formula directly to Column J (GROSS AMNT)
-ws.Cells(r, 10).Formula = f"=I{r}-VLOOKUP(D{r}, '[Ekway Credit Notes Details Processed.xlsx]Sheet1'!$A:$B, 2, FALSE)"
-ws.Rows(r).Font.Color = 0x0000FF # Color whole row Red
-ws.Cells(r, 10).Font.Color = 0x008000 # Color GROSS AMNT cell Green
-ws.Cells(r, 10).Font.Bold = True
-```
+*   **Final Output Files (`reports/`)**:
+    *   📁 `reports\GOGO - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\GABRIEL - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\LUK - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\MERITOR - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\LUMAX - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\RDH - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\KLN FILTERS - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *(Each workbook shows exactly 4 visible tabs: `ADD DIS`, `Sheet`, `H`, `D`.)*
 
 ---
 
-### Step 9: Isolating Fully Returned Invoices (`FULL GRN` Sheet)
-*   **User Action**: Watch the sheet updates.
-*   **System Action**: If an invoice's return credit equals or exceeds its gross amount, the system cuts the row from the brand sheet and appends it to the `FULL GRN` sheet.
-
-**Screenshot**:
-*(Screenshot reference: `full_grn_screenshot.png` — `Excel FULL GRN Sheet isolating 12 fully returned invoices`)*
-
----
-
-### Step 10: Building Consolidated Sheet (`ADD DIS` Sheet)
-*   **User Action**: Watch the sheets stack.
-*   **System Action**: Creates the primary `ADD DIS` worksheet, copies the formatted brand blocks (BI TVS, 3BS, WABCO) sequentially, adjusts the Excel block sum formulas, and sets it as the active sheet with a red tab.
-
-**Screenshot**:
-*(Screenshot reference: `excel_real_screenshot.png` — `Excel ADD DIS worksheet showing real figures`)*
-
----
-
-### Step 11: Auto-fitting Columns, Hiding Technical Sheets, Embedding SAP DTW (`Sheet`, `H`, `D`) & Final Save
-*   **User Action**: The script finishes cleanly, and the coordinator opens the workbook from `reports/`.
-*   **System Action**: Auto-fits column widths, hides the `11` supporting worksheets (`Ekway Sales Details`, `COPY`, `CN`, `BI TVS SALE`, `BI TVS`, `3BS SALE`, `3BS`, `WABCO SALE`, `WABCO`, `NON ARCH`, `FULL GRN`), saves **`reports\EKWAY - BRANDWISE DISCOUNT REPORT - <MONTH YEAR>.xlsx`**, cleans `.tmp_work/`, and calls [`src/convert_to_sap_dtw.py`](../src/convert_to_sap_dtw.py) (via `ekway-bot@ekway-brand-dis-bot-514917.iam.gserviceaccount.com` on Google Sheet `1c0X36lEbGf8_0FLM3c37cKX-wgrRTeUasUwoYu9ED0w`) to insert visible **`Sheet`**, **`H`**, and **`D`** tabs directly after **`ADD DIS`** in the same workbook.
-
-*   **Final Output File**:
-    📁 `reports\EKWAY - BRANDWISE DISCOUNT REPORT - <MONTH YEAR>.xlsx` *(with visible sheets: `ADD DIS`, `Sheet`, `H`, `D`)*
-
----
-
-### Step 12: Validation Guardrails & Email Notification
+### Step 12: Workspace Cleanup & Email Notification
 *   **User Action**: None (Automated).
-*   **System Action**: Verifies that the processed Sales report and Credit Notes report are successfully generated and non-empty. If the final copy is generated and valid, the email notification is sent to `SALES_MANAGER_EMAIL`, `FINANCE_MANAGER_EMAIL`, and `FINANCE_DIRECTOR_EMAIL` (with `COORDINATOR_EMAIL` and `CREDIT_CONTROL_EMAIL` in `Cc`) via SMTP or Outlook. If any stage failed or the report is empty, the email is bypassed to prevent sending empty/invalid reports.
+*   **System Action**: Removes `.tmp_work/` after all brand workbooks pass validation, then dispatches the email notification via SMTP or Outlook to configured recipients (`To` / `Cc`). If any stage fails or aborts on a missing master field, email dispatch is bypassed.
 
 ---
 
 ## 📈 Quality & Accuracy Controls
-1.  **Exact Matching**: Checked against manual calculations cell-by-cell using `verify_equal.py`.
-2.  **Visual Protection**: Cell scanning adjusts column widths dynamically based on formatted text lengths, preventing `###` clipping errors.
-3.  **Audit Logs**: Timestamped progress logs are printed to console/terminal output via `log()`.
-4.  **No Circular References**: Sum calculations are updated to write `0.0` if no rows are returned, completely resolving Excel circular reference warnings.
+1.  **Zero-Fallback Guardrails**: Aborts immediately on missing `BRAND_MASTER` warehouse/discount/threshold values or disallowed global fallback entries in `SAP_SETTINGS`.
+2.  **Live Master Audit**: Run `python src/convert_to_sap_dtw.py --test-sheets` anytime to verify Google Sheets connectivity and schema integrity.
+3.  **Visual Protection**: Formatted text-length autofit eliminates `###` clipping across all worksheets.
+4.  **No Circular References**: Empty `FULL GRN` tables write `0.0` instead of invalid `=SUM(L4:L3)` formulas.
 
 ---
 
 **Project By Ashen**
-
