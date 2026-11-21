@@ -1,4 +1,4 @@
-name: Run Ekway Brandwise Discount Report Pipeline
+name: Run DSL Brandwise Discount Report Pipeline
 
 on:
   # Triggered at ~07:58 AM IST on the 1st of each month via Apps Script (or manually from Actions tab).
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ekway-brand-discount-pipeline
+  group: dsl-brand-discount-pipeline
   cancel-in-progress: false
 
 jobs:
@@ -48,6 +48,6 @@ jobs:
       - name: Upload finalized discount report artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ekway-discount-reports
-          path: reports/EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx
+          name: dsl-discount-reports
+          path: reports/*BRANDWISE DISCOUNT REPORT - *.xlsx
           if-no-files-found: error

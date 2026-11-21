@@ -86,7 +86,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 warnings.simplefilter(action='ignore', category=FutureWarning)
 
 DEPARTMENTS = [
-    {"name": "Ekway", "tag": "EKWAY", "value": "Ekway"}
+    {"name": "DSL - Auto Parts", "tag": "DSL", "value": "Spares"}
 ]
 
 # Calculate start and end dates (support command line arguments for specific month/year)
@@ -329,9 +329,53 @@ def _open_apex_report_page(driver, wait, link_locator, apex_page_id, item_id, la
     wait_for_apex_loading(driver, wait)
     wait.until(EC.presence_of_element_located((By.ID, item_id)))
 
+def _set_apex_select_value(driver, item_id, preferred_value, preferred_label=None):
+    """Select an option on an Oracle APEX select item, falling back to label match if needed."""
+    resolved = driver.execute_script(
+        """
+        const itemId = arguments[0];
+        const prefVal = arguments[1];
+        const prefLabel = arguments[2] || "";
+        const el = document.getElementById(itemId);
+        let options = [];
+        let chosenVal = prefVal;
+        let chosenLabel = prefLabel;
+        let matched = false;
+        if (el && el.options) {
+            options = Array.from(el.options).map(o => ({
+                value: o.value,
+                text: (o.textContent || o.innerText || "").trim()
+            }));
+            const exact = options.find(o => o.value === prefVal);
+            const ciVal = options.find(o => o.value.toLowerCase() === String(prefVal).toLowerCase());
+            const ciLbl = prefLabel
+                ? options.find(o => o.text.toLowerCase() === String(prefLabel).toLowerCase())
+                : null;
+            const pick = exact || ciVal || ciLbl;
+            if (pick) {
+                chosenVal = pick.value;
+                chosenLabel = pick.text;
+                matched = true;
+            }
+        }
+        apex.item(itemId).setValue(chosenVal, null, true);
+        return { matched, chosenVal, chosenLabel, options };
+        """,
+        item_id,
+        preferred_value,
+        preferred_label or "",
+    )
+    if resolved and resolved.get("matched"):
+        log(f" Selected {item_id} = '{resolved['chosenVal']}' ({resolved['chosenLabel']})")
+    else:
+        log(f" Warning: '{preferred_value}' not found directly in {item_id}. Available options: {resolved.get('options') if resolved else []}")
+    return resolved
+
+
 def run_downloader(headless=True):
     _require_env_vars("LOGIN_URL", "DSL_USER", "DSL_PASS")
     clean_folders()
+    log(f" Download Period: {START_DATE} to {END_DATE}")
     
     chrome_options = Options()
     if headless:
@@ -388,9 +432,9 @@ def run_downloader(headless=True):
             log(f" Processing: {dept_name}")
 
             try:
-                driver.execute_script(f"apex.item('P179_DEP').setValue('{dept['value']}', null, true);")
-                driver.execute_script(f"apex.item('P179_STDATE').setValue('{START_DATE}');")
-                driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
+                _set_apex_select_value(driver, "P179_DEP", dept["value"], dept["name"])
+                driver.execute_script("apex.item('P179_STDATE').setValue(arguments[0]);", START_DATE)
+                driver.execute_script("apex.item('P179_ENDATE').setValue(arguments[0]);", END_DATE)
                 
                 try: 
                     refresh_btn = driver.find_element(By.ID, "B33631851733075861")
@@ -504,9 +548,9 @@ def run_downloader(headless=True):
             log(f" Processing Credit Notes for: {dept_name}")
 
             try:
-                driver.execute_script(f"apex.item('P432_DEP').setValue('{dept['value']}', null, true);")
-                driver.execute_script(f"apex.item('P432_STDATE').setValue('{START_DATE}');")
-                driver.execute_script(f"apex.item('P432_ENDATE').setValue('{END_DATE}');")
+                _set_apex_select_value(driver, "P432_DEP", dept["value"], dept["name"])
+                driver.execute_script("apex.item('P432_STDATE').setValue(arguments[0]);", START_DATE)
+                driver.execute_script("apex.item('P432_ENDATE').setValue(arguments[0]);", END_DATE)
                 
                 try: 
                     refresh_btn = driver.find_element(By.ID, "B110254407790833785")
@@ -2022,33 +2066,48 @@ def send_email_report(excel_path):
 # ================= MAIN EXECUTION PIPELINE =================
 
 def main():
-    required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS", "COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"]
-    if EMAIL_METHOD.lower() == "smtp":
-        required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
+    cli_args = {a.lower() for a in sys.argv[1:]}
+    headless = not bool(cli_args & {"--headful", "--visible", "visible", "headful"})
+    download_only = bool(cli_args & {"--download-only", "--download"})
+    dept_tag = DEPARTMENTS[0]["tag"]
+
+    required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS"]
+    if not download_only:
+        required_vars.extend(["COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"])
+        if EMAIL_METHOD.lower() == "smtp":
+            required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
     _require_env_vars(*required_vars)
 
     start_time = time.time()
     log("=== STARTING FULLY AUTOMATED REPORT PIPELINE ===")
-    
-    # Check if we should run headless (default: True, override via argument)
-    headless = True
-    if len(sys.argv) > 1:
-        arg = sys.argv[1].lower()
-        if arg in ["--headful", "--visible", "visible", "headful"]:
-            headless = False
             
     try:
         # Step 1: Headless Downloader
         run_downloader(headless=headless)
+
+        sales_raw_path = os.path.join(RAW_DATA_DIR, f"{dept_tag}_Sales_Raw.xlsx")
+        cn_raw_path = os.path.join(RAW_DATA_DIR, f"{dept_tag}_Credit_Notes_Raw.xlsx")
+
+        if download_only:
+            saved_dir = os.path.join(BASE_DIR, "Sales_Raw_Data")
+            os.makedirs(saved_dir, exist_ok=True)
+            for raw_path in [sales_raw_path, cn_raw_path]:
+                if os.path.exists(raw_path):
+                    dest_copy = os.path.join(saved_dir, os.path.basename(raw_path))
+                    _remove_file_if_exists(dest_copy)
+                    shutil.copy(raw_path, dest_copy)
+                    log(f"Saved downloaded raw file to: '{dest_copy}'")
+                else:
+                    log(f"Warning: Expected raw file not found: '{raw_path}'")
+            log("=== DOWNLOAD-ONLY RUN COMPLETE ===")
+            return
         
         # Step 2: Prepare raw files inside temporary work folder
         log("Preparing raw files for processing...")
         os.makedirs(WORK_DIR, exist_ok=True)
-        sales_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Sales_Raw.xlsx")
-        cn_raw_path = os.path.join(RAW_DATA_DIR, "EKWAY_Credit_Notes_Raw.xlsx")
 
-        target_sales_path = os.path.join(WORK_DIR, "Ekway Sales Details.xlsx")
-        target_cn_path = os.path.join(WORK_DIR, "Ekway Credit Notes Details.xlsx")
+        target_sales_path = os.path.join(WORK_DIR, f"{dept_tag} Sales Details.xlsx")
+        target_cn_path = os.path.join(WORK_DIR, f"{dept_tag} Credit Notes Details.xlsx")
         _remove_file_if_exists(target_sales_path)
         _remove_file_if_exists(target_cn_path)
 
