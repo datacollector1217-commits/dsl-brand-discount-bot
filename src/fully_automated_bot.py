@@ -70,6 +70,8 @@ DSL_PASS = os.environ.get("DSL_PASS")
 # --- EMAIL CONFIGURATIONS ---
 COORDINATOR_EMAIL = os.environ.get("COORDINATOR_EMAIL")
 SALES_MANAGER_EMAIL = os.environ.get("SALES_MANAGER_EMAIL")
+FINANCE_DIRECTOR_EMAIL = os.environ.get("FINANCE_DIRECTOR_EMAIL")
+FINANCE_MANAGER_EMAIL = os.environ.get("FINANCE_MANAGER_EMAIL")
 EMAIL_METHOD = os.environ.get("EMAIL_METHOD", "smtp")
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 try:
@@ -1908,30 +1910,44 @@ def compose_html_body(brand_data, month_year, excel_path):
     return html
 
 
-def _get_email_recipients():
-    """Return unique recipient email addresses preserving order."""
+def _split_unique_emails(*raw_values, exclude=None):
+    """Parse comma/semicolon-separated addresses while preserving order and uniqueness."""
+    excluded = {addr.lower() for addr in (exclude or ())}
     seen = set()
-    recipients = []
-    for raw in (COORDINATOR_EMAIL, SALES_MANAGER_EMAIL):
+    addresses = []
+    for raw in raw_values:
         if not raw:
             continue
         for addr in re.split(r"[,;]+", raw):
             addr = addr.strip()
             key = addr.lower()
-            if addr and key not in seen:
+            if addr and key not in seen and key not in excluded:
                 seen.add(key)
-                recipients.append(addr)
-    return recipients
+                addresses.append(addr)
+    return addresses
+
+
+def _get_email_recipients():
+    """Return (to_recipients, cc_recipients) lists preserving order and uniqueness."""
+    to_recipients = _split_unique_emails(
+        SALES_MANAGER_EMAIL, FINANCE_MANAGER_EMAIL, FINANCE_DIRECTOR_EMAIL
+    )
+    cc_recipients = _split_unique_emails(COORDINATOR_EMAIL, exclude=to_recipients)
+    if not to_recipients and cc_recipients:
+        to_recipients, cc_recipients = cc_recipients, []
+    return to_recipients, cc_recipients
 
 
 def send_via_outlook(excel_path, brand_data, month_year):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL")
-    recipients = _get_email_recipients()
+    to_recipients, cc_recipients = _get_email_recipients()
     import win32com.client
     print(f"[{sys.argv[0]}] Connecting to Outlook Application COM interface...")
     outlook = win32com.client.Dispatch("Outlook.Application")
     mail = outlook.CreateItem(0)
-    mail.To = "; ".join(recipients)
+    mail.To = "; ".join(to_recipients)
+    if cc_recipients:
+        mail.CC = "; ".join(cc_recipients)
     mail.Subject = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     mail.HTMLBody = compose_html_body(brand_data, month_year, excel_path)
     if os.path.exists(COMPANY_LOGO_PATH):
@@ -1950,12 +1966,15 @@ def send_via_outlook(excel_path, brand_data, month_year):
 
 def send_via_smtp(excel_path, brand_data, month_year):
     _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
-    recipients = _get_email_recipients()
+    to_recipients, cc_recipients = _get_email_recipients()
+    all_recipients = to_recipients + cc_recipients
     print(f"[{sys.argv[0]}] Connecting to SMTP Server: {SMTP_SERVER}:{SMTP_PORT}...")
     msg = MIMEMultipart("related")
     msg["Subject"] = f"EKWAY - BRANDWISE DISCOUNT REPORT - {month_year.upper()}"
     msg["From"]    = SMTP_USER
-    msg["To"]      = ", ".join(recipients)
+    msg["To"]      = ", ".join(to_recipients)
+    if cc_recipients:
+        msg["Cc"]  = ", ".join(cc_recipients)
 
     msg_alt = MIMEMultipart("alternative")
     msg.attach(msg_alt)
@@ -1978,7 +1997,7 @@ def send_via_smtp(excel_path, brand_data, month_year):
     server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
     server.starttls()
     server.login(SMTP_USER, SMTP_PASSWORD)
-    server.sendmail(SMTP_USER, recipients, msg.as_string())
+    server.sendmail(SMTP_USER, all_recipients, msg.as_string())
     server.quit()
     print("SUCCESS: Email sent via SMTP.")
 

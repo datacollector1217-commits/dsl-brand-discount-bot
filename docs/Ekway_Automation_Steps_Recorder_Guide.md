@@ -184,7 +184,7 @@ ws.Cells(r, 10).Font.Bold = True
 
 ### Step 12: Validation Guardrails & Email Notification
 *   **User Action**: None (Automated).
-*   **System Action**: Verifies that the processed Sales report and Credit Notes report are successfully generated and non-empty. If the final copy is generated and valid, the email notification is sent to the coordinator and sales manager via SMTP or Outlook. If any stage failed or the report is empty, the email is bypassed to prevent sending empty/invalid reports.
+*   **System Action**: Verifies that the processed Sales report and Credit Notes report are successfully generated and non-empty. If the final copy is generated and valid, the email notification is sent to `SALES_MANAGER_EMAIL`, `FINANCE_MANAGER_EMAIL`, and `FINANCE_DIRECTOR_EMAIL` (with `COORDINATOR_EMAIL` in `Cc`) via SMTP or Outlook. If any stage failed or the report is empty, the email is bypassed to prevent sending empty/invalid reports.
 
 ---
 
