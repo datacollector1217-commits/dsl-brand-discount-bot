@@ -55,7 +55,7 @@ pip install -r requirements.txt
     *   **`EXCLUDED_SPO`**: Excluded Sales Employees (currently `A103` — *Danushaka Saman Kumara -A103*) with `Active = Y/N` and a live **`Reason`** column (`Excluded SPO`).
     *   **`SETTINGS`**: Global calculation controls (`CASH_DISCOUNT_RATES = NONE` so no global 5%/7.5% cash discount gross-up is applied on flat DSL brands).
     *   **`SAP_SETTINGS`**: Global SAP B1 DTW parameters (`VAT_PERCENT = 18%`, `DOC_TYPE = dDocument_Items`, `COMMENTS = CREDIT NOTE - ADDITIONAL DISCOUNTS`, `SAP_SERIES = 113`, `TAX_CODE = VAT18`, `COSTING_CODE_3 = D03`, `NUM_AT_CARD_TAG = ADD BRAND WISE`). **`WAREHOUSE_CODE` and `COSTING_CODE_5` rows are intentionally absent** under the strict no-fallback policy.
-*   **Service Account Authentication:** Shared with **`ekway-bot@ekway-brand-dis-bot-514917.iam.gserviceaccount.com`**.
+*   **Service Account Authentication:** Shared with **`dsl-bot@dsl-brand-discounts-automation.iam.gserviceaccount.com`**.
     *   **Local runs:** Uses `config/service_account.json`.
     *   **GitHub Actions:** Uses the `GOOGLE_SERVICE_ACCOUNT_JSON` repository secret.
 
