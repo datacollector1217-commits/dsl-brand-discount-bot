@@ -231,7 +231,7 @@ Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT
 
 ### B. Cloud Automation (Google Apps Script + GitHub Actions)
 1. **GitHub Actions Workflow**: [.github/workflows/pipeline.yml](../.github/workflows/pipeline.yml) installs dependencies, runs `src/fully_automated_bot.py` using Repository Secrets (`DSL_USER`, `DSL_PASS`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `SAP_MASTER_SHEET_ID`, SMTP/email secrets), and uploads reports as the `dsl-discount-reports` artifact.
-2. **Google Apps Script Scheduler**: Triggers `workflow_dispatch` at **exact 7:45 AM IST** on the 1st of every month via [scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs) (off-peak MIS portal window) so finalized email notifications arrive by **~7:49 AM IST** (before 8:00 AM peak hours).
+2. **Google Apps Script Scheduler**: Triggers `workflow_dispatch` at **exact 7:50 AM IST** on the 1st of every month via [scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs) (off-peak MIS portal window) so finalized email notifications arrive by **~7:54 AM IST** (before 8:00 AM peak hours).
 
 ### C. Observed Runtime Benchmark (Off-Peak MIS Portal)
 

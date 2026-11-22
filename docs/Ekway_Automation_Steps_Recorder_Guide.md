@@ -203,7 +203,7 @@ elif clean_total_sale < brand_min_threshold:
 ---
 
 ## ⏱️ Observed Execution Timing (Off-Peak MIS Portal)
-*Measured on GitHub Actions (`ubuntu-latest`, 8 active brand groups including tiered `LEYPARTS`) during **off-peak MIS portal hours** (non-peak usage). Running during peak office hours may increase MIS portal query/download time; the monthly Apps Script trigger ([scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs)) fires at **exact 7:45 AM IST** on the 1st of every month so finalized emails arrive around **~7:49 AM IST**.*
+*Measured on GitHub Actions (`ubuntu-latest`, 8 active brand groups including tiered `LEYPARTS`) during **off-peak MIS portal hours** (non-peak usage). Running during peak office hours may increase MIS portal query/download time; the monthly Apps Script trigger ([scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs)) fires at **exact 7:50 AM IST** on the 1st of every month so finalized emails arrive around **~7:54 AM IST**.*
 
 | Pipeline Phase | Duration | Breakdown |
 | :--- | ---: | :--- |
