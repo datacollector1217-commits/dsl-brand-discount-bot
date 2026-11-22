@@ -147,16 +147,16 @@ When `run_all.bat` is executed, [src/fully_automated_bot.py](../src/fully_automa
    *   The row is removed from the brand sheet and appended to the hidden **`FULL GRN`** sheet with the remaining return credit recorded in `GROSS AMNT`.
 4. Rebuilds the **Grand Total** rows (yellow fill `#FFFF00`) with safe empty-state handling (`0.0` if 0 rows) to prevent circular references.
 
-### Stage 5: Final Consolidation, Visibility & Per-Brand Save
-1. Builds the **`ADD DIS`** sheet for that brand group, sets its tab color to **Red** (`#FF0000`), and focuses cell `A1`.
-2. Hides all **7** supporting worksheets (`DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `<BRAND>`, `NON ARCH`, `FULL GRN`).
+### Stage 5: Final Visibility & Per-Brand Save
+1. Keeps the brand's own detail sheet (**`<BRAND>`**, e.g. `GOGO`, `KLN FILTERS`, `MERITOR`) as the single visible main report sheet — sets its tab color to **Red** (`#FF0000`) and focuses cell `A1` (**no duplicate `ADD DIS` sheet is created** in single-brand workbooks).
+2. Hides all **6** supporting worksheets (`DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `NON ARCH`, `FULL GRN`).
 3. Applies fast formatted-width column autofit across all worksheets.
 4. Saves each brand group workbook to **`reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`** (e.g., `reports\GOGO - BRAND DISCOUNT REPORT - OCTOBER 2026.xlsx`).
 
 ### Stage 6: SAP B1 DTW Upload Tabs (`Sheet`, `H`, `D`) & Cleanup
-1. Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after="ADD DIS")`) for every generated brand workbook.
+1. Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after=prefix)`) for every generated brand workbook.
 2. Validates `SPO_CODES`, `BRAND_MASTER` (including per-brand `Warehouse Code`), and `SAP_SETTINGS` (aborting immediately if any fallback is configured or any required field is blank).
-3. Embeds visible **`Sheet`** (headers Row 1, data Row 2+, `freeze_panes = "A2"`), **`H`** (218-column `ORIN` header template, `Series = 113`), and **`D`** (171-column `RIN1` lines template, per-brand `WarehouseCode` & `COGSCostingCode5`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA` / `DSCE`→`DSE` / `DSCT`→`DST`, `UnitPrice = ADD VALUE / 1.18`) directly after **`ADD DIS`**.
+3. Embeds visible **`Sheet`** (headers Row 1, data Row 2+, `freeze_panes = "A2"`), **`H`** (218-column `ORIN` header template, `Series = 113`), and **`D`** (171-column `RIN1` lines template, per-brand `WarehouseCode` & `COGSCostingCode5`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA` / `DSCE`→`DSE` / `DSCT`→`DST`, `UnitPrice = ADD VALUE / 1.18`) directly after **`<BRAND>`**.
 4. Cleans `.tmp_work/` after all brand workbooks succeed.
 
 ### Stage 7: Email Dispatch & Artifact Upload
@@ -200,15 +200,14 @@ The pipeline enforces a **zero-fallback** architecture and **immediately aborts 
 
 ## 📋 Per-Brand Workbook Structure & Sheet Visibility
 
-Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`) contains **4 visible sheets** (`ADD DIS`, `Sheet`, `H`, `D`) and **7 hidden supporting sheets**:
+Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`) contains **4 visible sheets** (`<BRAND>`, `Sheet`, `H`, `D`) and **6 hidden supporting sheets** (no duplicate `ADD DIS` tab):
 
 | Sheet Name | Visibility | Purpose | Styling / Structure Rules |
 | :--- | :--- | :--- | :--- |
-| **`ADD DIS`** ⭐ | **Visible** | Final brand additional discount schedule (`IN` invoices only, `IN + CN` pure net total in `TOTAL SALE`). Active sheet on opening. | Red tab color (`#FF0000`). Column K (blue fill), Column L (peach fill). `MERITOR` includes green Column M (`BRAND`). |
+| **`<BRAND>`** ⭐ | **Visible** | Main brand additional discount schedule (`GOGO`, `KLN FILTERS`, `GABRIEL`, `LUK`, `LUMAX`, `MERITOR`, or `RDH`; `IN` invoices only, `IN + CN` pure net total in `TOTAL SALE`). Active sheet on opening. | Red tab color (`#FF0000`). Row 1 underlined title. Column K (blue fill), Column L (peach fill). Partial returns in Red text with Green `GROSS AMNT`. `MERITOR` includes green Column M (`BRAND`). |
 | **`Sheet`** | **Visible** | Working SAP B1 mapping table joining invoice lines with `SPO_CODES`, `BRAND_MASTER`, destination `Warehouse`, `NumAtCard`, and W/O VAT values. | Header on Row 1 (`#1F4E3D`), data from Row 2 (`freeze_panes = "A2"`). |
 | **`H`** | **Visible** | SAP B1 DTW Credit Memo Header (`ORIN`) import template (**218 columns**, 2 header rows + data rows, matching `REEF_006.xlsx`). | `Series = 113`, `DocType = dDocument_Items`, `CardCode`, `DocDate`/`DocDueDate`/`TaxDate`, `NumAtCard`, `SalesPersonCode`, DSL trailing UDF columns. |
-| **`D`** | **Visible** | SAP B1 DTW Credit Memo Lines (`RIN1`) import template (**171 columns**, 2 header rows + data rows). | `ItemCode`, `UnitPrice` (`ADD VALUE / 1.18`), `TaxCode = VAT18`, `WarehouseCode` & `COGSCostingCode5` (`S03`/`S04` per brand), `COGSCostingCode2` (brand), `COGSCostingCode3 = D03`, `COGSCostingCode4` (`DSCA`→`DSA`, `DSCE`→`DSE`, `DSCT`→`DST`). |
-| **`<BRAND>`** | *Hidden* | Working brand detail sheet (`GOGO`, `GABRIEL`, `LUK`, `MERITOR`, `LUMAX`, `RDH`, or `KLN FILTERS`; `IN` invoices only). | Row 1 title underlined. Partial return rows in Red text with Green `GROSS AMNT`. |
+| **`D`** | **Visible** | SAP B1 DTW Credit Memo Lines (`RIN1`) import template (**171 columns**, 2 header rows + data rows). | `ItemCode`, `UnitPrice` (`ADD VALUE / 1.18`), `TaxCode = VAT18`, `WarehouseCode` & `COGSCostingCode5` (`S03`/`S04` per brand), `COGSCostingCode` (brand), `COGSCostingCode2` (rep), `COGSCostingCode3 = D03`, `COGSCostingCode4` (`DSCA`→`DSA`, `DSCE`→`DSE`, `DSCT`→`DST`). |
 | **`FULL GRN`** | *Hidden* | All fully returned invoices for that brand group. | Headers in light gray (`#F2F2F2`), Brand column green (`#C1F0C8`). |
 | **`NON ARCH`** | *Hidden* | Audit sheet of all excluded `IN` invoices for that brand group. | Column N (`REASON`) displays exact Google Sheet or rule reason. |
 | `DSL Sales Details - Spares` | *Hidden* | Brand-filtered raw sales subset extracted from the full raw file. | Lightweight extraction (~130 KB–460 KB total workbook size). |

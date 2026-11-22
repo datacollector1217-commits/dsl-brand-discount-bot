@@ -1559,81 +1559,93 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
 
     autofit_sheet_columns(ws_grn, start_row=3)
 
-    # Combined Report
-    log("Creating combined 'ADD DIS' sheet...")
+    # Final Main Sheet: keep <BRAND> directly for single-brand workbooks (no duplicate ADD DIS);
+    # only build combined 'ADD DIS' when multiple brand tabs are merged into one workbook.
     brand_sheets = active_brand_sheets
     if "ADD DIS" in wb.sheetnames:
         del wb["ADD DIS"]
-    
-    first_sale_tab = f"{brand_sheets[0]} SALE" if brand_sheets else "GOGO SALE"
-    try:
-        first_sale_idx = wb.sheetnames.index(first_sale_tab)
-        target_idx = first_sale_idx + 1
-    except ValueError:
-        target_idx = 4
-        
-    ws_combined = wb.create_sheet("ADD DIS", index=target_idx)
-    ws_combined.views.sheetView[0].showGridLines = True
-    ws_combined.sheet_properties.tabColor = "FF0000"
-    
-    def adjust_formula(formula, offset):
-        if not isinstance(formula, str) or not formula.startswith("="):
-            return formula
-        def shift_match(match):
-            val = int(match.group(0))
-            if 1 <= val <= 10000:
-                return str(val + offset)
-            return match.group(0)
-        return re.sub(r"(?<=[A-Z])\d+", shift_match, formula)
 
-    target_row = 1
-    for sheet_name in brand_sheets:
-        if sheet_name not in wb.sheetnames: continue
-        ws_src = wb[sheet_name]
-        source_max_row = ws_src.max_row
-        source_max_col = ws_src.max_column
-        offset = (target_row + 3) - 4
-        
-        for r in range(1, source_max_row + 1):
-            for c in range(1, source_max_col + 1):
-                src_cell = ws_src.cell(row=r, column=c)
-                tgt_cell = ws_combined.cell(row=target_row, column=c)
-                
-                val = src_cell.value
-                if isinstance(val, str) and val.startswith("="):
-                    tgt_cell.value = adjust_formula(val, offset)
-                else:
-                    tgt_cell.value = val
-                
-                if src_cell.font: tgt_cell.font = copy.copy(src_cell.font)
-                if src_cell.fill: tgt_cell.fill = copy.copy(src_cell.fill)
-                if src_cell.border: tgt_cell.border = copy.copy(src_cell.border)
-                if src_cell.alignment: tgt_cell.alignment = copy.copy(src_cell.alignment)
-                if src_cell.number_format: tgt_cell.number_format = src_cell.number_format
-            
-            if r in ws_src.row_dimensions:
-                h = ws_src.row_dimensions[r].height
-                if h is not None:
-                    ws_combined.row_dimensions[target_row].height = h
-            target_row += 1
-            
-        if sheet_name != brand_sheets[-1]:
-            for _ in range(3):
+    if len(brand_sheets) == 1 and brand_sheets[0] in wb.sheetnames:
+        ws_main = wb[brand_sheets[0]]
+        ws_main.sheet_state = "visible"
+        ws_main.sheet_properties.tabColor = "FF0000"
+        ws_main.views.sheetView[0].selection = [Selection(activeCell="A1", sqref="A1")]
+        target_idx = wb.sheetnames.index(ws_main.title)
+        sheets_to_hide = (
+            ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
+            + [f"{p} SALE" for p in brand_sheets]
+        )
+    else:
+        log("Creating combined 'ADD DIS' sheet...")
+        first_sale_tab = f"{brand_sheets[0]} SALE" if brand_sheets else "GOGO SALE"
+        try:
+            first_sale_idx = wb.sheetnames.index(first_sale_tab)
+            target_idx = first_sale_idx + 1
+        except ValueError:
+            target_idx = 4
+
+        ws_main = wb.create_sheet("ADD DIS", index=target_idx)
+        ws_main.views.sheetView[0].showGridLines = True
+        ws_main.sheet_properties.tabColor = "FF0000"
+
+        def adjust_formula(formula, offset):
+            if not isinstance(formula, str) or not formula.startswith("="):
+                return formula
+            def shift_match(match):
+                val = int(match.group(0))
+                if 1 <= val <= 10000:
+                    return str(val + offset)
+                return match.group(0)
+            return re.sub(r"(?<=[A-Z])\d+", shift_match, formula)
+
+        target_row = 1
+        for sheet_name in brand_sheets:
+            if sheet_name not in wb.sheetnames:
+                continue
+            ws_src = wb[sheet_name]
+            source_max_row = ws_src.max_row
+            source_max_col = ws_src.max_column
+            offset = (target_row + 3) - 4
+
+            for r in range(1, source_max_row + 1):
+                for c in range(1, source_max_col + 1):
+                    src_cell = ws_src.cell(row=r, column=c)
+                    tgt_cell = ws_main.cell(row=target_row, column=c)
+
+                    val = src_cell.value
+                    if isinstance(val, str) and val.startswith("="):
+                        tgt_cell.value = adjust_formula(val, offset)
+                    else:
+                        tgt_cell.value = val
+
+                    if src_cell.font: tgt_cell.font = copy.copy(src_cell.font)
+                    if src_cell.fill: tgt_cell.fill = copy.copy(src_cell.fill)
+                    if src_cell.border: tgt_cell.border = copy.copy(src_cell.border)
+                    if src_cell.alignment: tgt_cell.alignment = copy.copy(src_cell.alignment)
+                    if src_cell.number_format: tgt_cell.number_format = src_cell.number_format
+
+                if r in ws_src.row_dimensions:
+                    h = ws_src.row_dimensions[r].height
+                    if h is not None:
+                        ws_main.row_dimensions[target_row].height = h
                 target_row += 1
-                
-    autofit_sheet_columns(ws_combined, start_row=3)
-    
-    sheets_to_hide = (
-        ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
-        + [f"{p} SALE" for p in brand_sheets]
-        + list(brand_sheets)
-    )
+
+            if sheet_name != brand_sheets[-1]:
+                for _ in range(3):
+                    target_row += 1
+
+        autofit_sheet_columns(ws_main, start_row=3)
+        ws_main.sheet_state = "visible"
+        sheets_to_hide = (
+            ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
+            + [f"{p} SALE" for p in brand_sheets]
+            + list(brand_sheets)
+        )
+
     for s in sheets_to_hide:
         if s in wb.sheetnames:
             wb[s].sheet_state = "hidden"
-            
-    ws_combined.sheet_state = "visible"
-    
+
     wb.active = target_idx
     wb.views = [BookView(activeTab=target_idx)]
 
@@ -1643,7 +1655,7 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
         wb.save(sales_file)
         
         # User-friendly copy
-        title_val = ws_combined.cell(row=1, column=1).value or ""
+        title_val = ws_main.cell(row=1, column=1).value or ""
         match = re.search(r"\(([^)]+)\)", title_val)
         if match:
             month_year = match.group(1).strip()
@@ -2279,7 +2291,7 @@ def main():
                 dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
                     user_filename,
                     posting_date=dt.now().date(),
-                    insert_after="ADD DIS",
+                    insert_after=prefix,
                 )
                 log(
                     f"[{prefix}] Embedded {dtw_summary['total_records']} SAP DTW records "

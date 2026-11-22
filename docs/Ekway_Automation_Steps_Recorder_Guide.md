@@ -166,31 +166,31 @@ elif clean_total_sale < brand_min_threshold:
 
 ---
 
-### Step 10: Building `ADD DIS`, Hiding Supporting Tabs & Saving Per-Brand Workbooks
+### Step 10: Finalizing Main `<BRAND>` Sheet, Hiding Supporting Tabs & Saving Per-Brand Workbooks
 *   **User Action**: None (Automated).
-*   **System Action**: Creates `ADD DIS` (Red tab `#FF0000`, active sheet focused on `A1`), auto-fits column widths, hides all **7** supporting tabs (`DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `<BRAND>`, `NON ARCH`, `FULL GRN`), and saves each report to `reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`.
+*   **System Action**: Keeps each brand's own detail sheet (`<BRAND>`, e.g. `GOGO`, `KLN FILTERS`, `MERITOR`) as the single visible main report tab (Red tab `#FF0000`, active sheet focused on `A1`, no duplicate `ADD DIS` tab), auto-fits column widths, hides all **6** supporting tabs (`DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `NON ARCH`, `FULL GRN`), and saves each report to `reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`.
 
-**Screenshot (Illustrative `ADD DIS` Layout)**:
-*(Screenshot reference: `excel_real_screenshot.png` — `ADD DIS worksheet showing formatted figures`)*
+**Screenshot (Illustrative Main Report Layout)**:
+*(Screenshot reference: `excel_real_screenshot.png` — `Main discount worksheet showing formatted figures`)*
 
 ---
 
 ### Step 11: Embedding SAP B1 DTW Upload Tabs (`Sheet`, `H`, `D`)
 *   **User Action**: Open the finished brand workbooks in `reports/`.
-*   **System Action**: Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after="ADD DIS")`) on each brand report to insert:
+*   **System Action**: Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after=prefix)`) on each brand report to insert:
     *   **`Sheet`** (Visible): Working lookup table (`freeze_panes = "A2"`).
     *   **`H`** (Visible): 218-column `ORIN` header template (`Series = 113`, `NumAtCard = <Docnum> <pct>%  ADD BRAND WISE <MONTH>`, `SalesPersonCode` from `SPO_CODES`).
     *   **`D`** (Visible): 171-column `RIN1` lines template (`UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` and `COGSCostingCode5` set strictly from each brand's `BRAND_MASTER` Column I: `S04` for `KLN FILTERS`, `S03` for `GOGO`/`GABRIEL`/`LUK`/`MERITOR`/`LUMAX`/`RDH`).
 
 *   **Final Output Files (`reports/`)**:
-    *   📁 `reports\GOGO - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\GABRIEL - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
-    *   📁 `reports\LUK - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
-    *   📁 `reports\MERITOR - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
-    *   📁 `reports\LUMAX - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
-    *   📁 `reports\RDH - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\GOGO - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\KLN FILTERS - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
-    *(Each workbook shows exactly 4 visible tabs: `ADD DIS`, `Sheet`, `H`, `D`.)*
+    *   📁 `reports\LUK - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\LUMAX - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\MERITOR - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\RDH - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *(Each workbook shows exactly 4 visible tabs: `<BRAND>`, `Sheet`, `H`, `D` — zero duplicate `ADD DIS` sheet.)*
 
 ---
 

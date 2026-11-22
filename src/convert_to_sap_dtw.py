@@ -1669,9 +1669,9 @@ def append_sap_dtw_sheets_to_workbook(
     excel_master: Path | None = None,
     allow_report_rep_fallback: bool = False,
     reauth: bool = False,
-    insert_after: str = "ADD DIS",
+    insert_after: str | None = None,
 ) -> dict[str, Any]:
-    """Append visible Sheet, H, D tabs right after ``insert_after`` inside ``report_path``."""
+    """Append visible Sheet, H, D tabs right after ``insert_after`` (or active brand / ADD DIS tab)."""
     _load_env_file()
     target_path = Path(report_path).expanduser().resolve()
     effective_date = posting_date or date.today()
@@ -1690,7 +1690,18 @@ def append_sap_dtw_sheets_to_workbook(
             rep_map=rep_map,
             rep_hints=rep_hints,
         )
-        _populate_dtw_sheets(wb, records, insert_after=insert_after)
+        anchor = insert_after
+        if not anchor or anchor not in wb.sheetnames:
+            if "ADD DIS" in wb.sheetnames:
+                anchor = "ADD DIS"
+            elif sheet_counts:
+                anchor = next(iter(sheet_counts.keys()))
+        _populate_dtw_sheets(wb, records, insert_after=anchor)
+        if anchor and anchor in wb.sheetnames:
+            anchor_idx = wb.sheetnames.index(anchor)
+            wb.active = anchor_idx
+            if wb.views:
+                wb.views[0].activeTab = anchor_idx
         wb.save(target_path)
     finally:
         wb.close()

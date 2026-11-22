@@ -101,20 +101,19 @@ Double-click `run_all.bat` or run `python src/fully_automated_bot.py` from the p
 
 ## 🔒 Worksheet Visibility & SAP B1 DTW Tabs
 
-Each per-brand workbook saved to **`reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`** hides all **7** supporting sheets:
+Each per-brand workbook saved to **`reports\<Brand Name> - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`** hides all **6** supporting sheets (and does not create a duplicate `ADD DIS` sheet):
 - `DSL Sales Details - Spares` (brand-filtered raw subset)
 - `COPY` (sales `IN` block)
 - `CN` (credit notes)
 - `<BRAND> SALE` (`IN + CN` pure sales lookup)
-- `<BRAND>` (working brand detail sheet)
 - `NON ARCH` (exclusions audit)
 - `FULL GRN` (fully returned invoices)
 
 And displays **4 visible tabs** in exact order:
-- **`ADD DIS`** — Active monthly brand discount schedule (Red tab `#FF0000`).
+- **`<BRAND>`** — Active monthly brand discount schedule (Red tab `#FF0000`, e.g. `GOGO`, `KLN FILTERS`, `MERITOR`).
 - **`Sheet`** — Working SAP B1 mapping table (Row 1 header `#1F4E3D`, `freeze_panes = "A2"`).
 - **`H`** — **218-column** SAP B1 DTW Credit Memo Header (`ORIN`) template (`Series = 113`, `DocType = dDocument_Items`, `Comments`/`JournalMemo = CREDIT NOTE - ADDITIONAL DISCOUNTS`, `NumAtCard = <Docnum> <pct>%  ADD BRAND WISE <MONTH>`, `SalesPersonCode` from `SPO_CODES`, trailing DSL UDF columns matching `REEF_006.xlsx`).
-- **`D`** — **171-column** SAP B1 DTW Credit Memo Lines (`RIN1`) template (`ItemCode` & `COGSCostingCode2` from `BRAND_MASTER`, `UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` & `COGSCostingCode5` strictly populated per brand from `BRAND_MASTER` Column I: `S03` or `S04`).
+- **`D`** — **171-column** SAP B1 DTW Credit Memo Lines (`RIN1`) template (`ItemCode` & `COGSCostingCode` from `BRAND_MASTER`, `COGSCostingCode2` = Rep, `UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` & `COGSCostingCode5` strictly populated per brand from `BRAND_MASTER` Column I: `S03` or `S04`).
 
 ---
 
