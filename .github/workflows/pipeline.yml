@@ -35,12 +35,11 @@ jobs:
           DSL_PASS: ${{ secrets.DSL_PASS }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          # Temporarily send only to ashenf@douglas.lk (other recipients cleared for now)
-          COORDINATOR_EMAIL: ashenf@douglas.lk
-          SALES_MANAGER_EMAIL: ashenf@douglas.lk
-          FINANCE_DIRECTOR_EMAIL: ""
-          FINANCE_MANAGER_EMAIL: ""
-          CREDIT_CONTROL_EMAIL: ""
+          COORDINATOR_EMAIL: ${{ secrets.COORDINATOR_EMAIL }}
+          SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
+          FINANCE_DIRECTOR_EMAIL: ${{ secrets.FINANCE_DIRECTOR_EMAIL }}
+          FINANCE_MANAGER_EMAIL: ${{ secrets.FINANCE_MANAGER_EMAIL }}
+          CREDIT_CONTROL_EMAIL: ${{ secrets.CREDIT_CONTROL_EMAIL }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
