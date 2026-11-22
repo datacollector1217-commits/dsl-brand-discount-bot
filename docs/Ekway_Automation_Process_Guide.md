@@ -49,10 +49,11 @@ pip install -r requirements.txt
 ### 3. Google Sheets Master Data Access (`DSL SAP B1 MASTER DATA`)
 *   **Master Spreadsheet:** `DSL SAP B1 MASTER DATA` (`19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`, owned by `reportsautoparts@gmail.com`), containing 6 live configuration tabs:
     *   **`SPO_CODES`**: 166 active DSL Sales Employees (`A01`–`A133`, `B11`–`B43`, `BS1`–`BS9`, `EV1`–`EVW`, `T01`–`T51`, `S0G`, `S0T`, `S0B`, `S01`, `SBS`, `SOI` mapped to SAP `SlpCode` `601`–`836`).
-    *   **`BRAND_MASTER`**: 161 active DSL brands defining `ItemCode` (`DSAS20xxx` / `DSES20xxx` / `DSTS20xxx`), `Brand Costing Code` (`B001`–`B338`), Column B (`Report Aliases` — optional report name / multi-brand grouping key such as `LUK` or `MERITOR`), Column G (`Discount %`), Column H (`Min Sales Threshold`), and Column I (per-brand destination **`Warehouse Code`**: `S03` or `S04`). Any active brand with `Discount %` and `Min Sales Threshold` populated automatically runs with **zero Python edits**.
+    *   **`BRAND_MASTER`**: 161 active DSL brands defining `ItemCode` (`DSAS20xxx` / `DSES20xxx` / `DSTS20xxx`), `Brand Costing Code` (`B001`–`B338`), Column B (`Report Aliases` — optional report name / multi-brand grouping key such as `LUK` or `MERITOR`), Column G (`Discount %` — flat percentage or `TIERED`), Column H (`Min Sales Threshold`), and Column I (per-brand destination **`Warehouse Code`**: `S03` or `S04`). Any active brand with `Discount %` and `Min Sales Threshold` populated automatically runs with **zero Python edits**.
+    *   **`BRAND_TIERS`**: Optional master sheet defining tiered net-sales brackets (`Min Net Sales`, `Target Discount %`) and per-brand invoice-discount netting (`Net Existing Disc = Y/N`, `Allowed Invoice Disc %`) for brands configured with `Discount % = TIERED` in `BRAND_MASTER` (currently `LEYPARTS`: `25,000+` -> `10%`, `200,000+` -> `15%`, net of `5%`/`10%` invoice discounts).
     *   **`EXCLUDED_CUSTOMERS`**: 18 active `DSCA...` customer codes (including retail/wholesale 221 & 273 VAT/non-VAT accounts such as `DSCA14151`–`DSCA14154`, `DSCA14189`–`DSCA14190`, `DSCA12644`, etc.) with `Active = Y/N` and a live **`Reason`** column.
     *   **`EXCLUDED_SPO`**: Excluded Sales Employees (currently `A103` — *Danushaka Saman Kumara -A103*) with `Active = Y/N` and a live **`Reason`** column (`Excluded SPO`).
-    *   **`SETTINGS`**: Global calculation controls (`CASH_DISCOUNT_RATES = NONE` so no 5%/7.5% cash discount gross-up is applied on DSL brands).
+    *   **`SETTINGS`**: Global calculation controls (`CASH_DISCOUNT_RATES = NONE` so no global 5%/7.5% cash discount gross-up is applied on flat DSL brands).
     *   **`SAP_SETTINGS`**: Global SAP B1 DTW parameters (`VAT_PERCENT = 18%`, `DOC_TYPE = dDocument_Items`, `COMMENTS = CREDIT NOTE - ADDITIONAL DISCOUNTS`, `SAP_SERIES = 113`, `TAX_CODE = VAT18`, `COSTING_CODE_3 = D03`, `NUM_AT_CARD_TAG = ADD BRAND WISE`). **`WAREHOUSE_CODE` and `COSTING_CODE_5` rows are intentionally absent** under the strict no-fallback policy.
 *   **Service Account Authentication:** Shared with **`ekway-bot@ekway-brand-dis-bot-514917.iam.gserviceaccount.com`**.
     *   **Local runs:** Uses `config/service_account.json`.
@@ -66,6 +67,7 @@ Each active brand group below (automatically discovered from `BRAND_MASTER` rows
 | **`GABRIEL`** | `GABRIEL` | `DSAS20461` | `B100` | `75,000` | `5%` | `S03` |
 | **`GOGO`** | `GOGO` | `DSAS20546` | `B103` | `75,000` | `10%` | `S03` |
 | **`KLN FILTERS`** | `KLN FILTERS` *(only; excludes `KLN`)* | `DSAS20456` | `B107` | `10,000` | `5%` | `S04` |
+| **`LEYPARTS`** *(tiered)* | `LEYPARTS` | `DSAS20697` | `B146` | `25,000` / `200,000` | `TIERED` (`10%` / `15%` net `5%, 10`) | `S03` |
 | **`LUK`** | `LUK CLUTCH D/C` (alias `LUK`) | `DSAS20686` | `B147` | `100,000` | `10%` | `S03` |
 | **`LUMAX`** | `LUMAX` | `DSAS20635` | `B148` | `50,000` | `5%` | `S03` |
 | **`MERITOR`** *(combined)* | `MERITOR` + `MERITOR CLUTCH` | `DSAS20624` / `DSAS20913` | `B150` / `B245` | `100,000` *(combined)* | `5%` | `S03` |
@@ -127,15 +129,15 @@ When `run_all.bat` is executed, [src/fully_automated_bot.py](../src/fully_automa
 3. Sorts the retained return rows ascending, updates the native Excel Table object `dsl_sales_return_details_spar`, groups returns by `REFERENCE INVOICE`, and builds the shared lookup sheet (`Sheet1`) mapping each invoice number to its summed `LINE AMT. WITH VAT.`.
 
 ### Stage 3: Single-Pass Raw Load & Per-Brand Sales Processing (Level 1)
-1. Loads live master data once from Google Sheets (`BRAND_MASTER`, `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS`, `SAP_SETTINGS`) and immediately enforces the **strict no-fallback checks**.
+1. Loads live master data once from Google Sheets (`BRAND_MASTER`, `BRAND_TIERS`, `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS`, `SAP_SETTINGS`) and immediately enforces the **strict no-fallback checks**.
 2. Reads the full raw sheet **`DSL Sales Details - Spares`** into memory **once** and normalizes DSL column headers (`Cus. code`→`Cus.code`, `Rep.`→`Rep`, `Line Amount Without VAT.`→`Lineamntwithoutvat`, `Line VAT. Amnt.`→`Line Vat Amnt`, `Line Amount With VAT`→`Lineamntwithvat`).
-3. Loops over each active brand group loaded live from Google Sheets `BRAND_MASTER` (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`) and creates a **fresh, lightweight workbook** containing only that brand group's raw rows (~130 KB–460 KB instead of duplicating ~80,000 raw rows into every file):
+3. Loops over each active brand group loaded live from Google Sheets `BRAND_MASTER` (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LEYPARTS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`) and creates a **fresh, lightweight workbook** containing only that brand group's raw rows (~130 KB–460 KB instead of duplicating ~80,000 raw rows into every file):
    *   Sorts the brand group's rows **chronologically by `Docdate`** (oldest to newest).
    *   Separates Credit Notes (`Doctype == "CN"`) into the hidden `CN` sheet and keeps strictly Sales Invoices (`Doctype == "IN"`) for detail sheets (`COPY`, `<BRAND>`, `ADD DIS`, `NON ARCH`) — **no `CN` document numbers appear in the final discount table**.
    *   Combines `MERITOR` + `MERITOR CLUTCH` into a single **`MERITOR`** group (`MULTI_BRAND_GROUPS`) so combined net sales count together toward the `100,000` threshold, adding a 13th `BRAND` column (Column M, light green fill `#C1F0C8`) to distinguish each invoice's exact sub-brand.
    *   Calculates each customer's **net ("pure") brand sales** (`IN + CN` sum of `Lineamntwithvat`) into `<BRAND> SALE` and writes it to Column B (`TOTAL SALE`).
    *   Applies the strict **5-tier exclusion order** (using live Google Sheets reasons) and routes excluded `IN` rows to `NON ARCH`.
-   *   Writes dynamic `GROSS AMNT` and `ADD VALUE` (`=J{row}*K{row}`) formulas using each brand's exact `Discount %` from `BRAND_MASTER` Column G.
+   *   Writes dynamic `GROSS AMNT` and `ADD VALUE` (`=J{row}*K{row}`) formulas using each brand's exact `Discount %` from `BRAND_MASTER` Column G — or `BRAND_TIERS` brackets + invoice-discount netting (`=I{row}/(100-disc)*100`, `target - disc%`) for `TIERED` brands such as `LEYPARTS`.
 
 ### Stage 4: Returns & GRN Application (Level 2 Part 2)
 1. Matches invoice numbers (`Docnum`) on each brand detail sheet against the shared return lookup table (`Sheet1`).
@@ -204,7 +206,7 @@ Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT
 
 | Sheet Name | Visibility | Purpose | Styling / Structure Rules |
 | :--- | :--- | :--- | :--- |
-| **`<BRAND>`** ⭐ | **Visible** | Main brand additional discount schedule (`GOGO`, `KLN FILTERS`, `GABRIEL`, `LUK`, `LUMAX`, `MERITOR`, or `RDH`; `IN` invoices only, `IN + CN` pure net total in `TOTAL SALE`). Active sheet on opening. | Red tab color (`#FF0000`). Row 1 underlined title. Column K (blue fill), Column L (peach fill). Partial returns in Red text with Green `GROSS AMNT`. `MERITOR` includes green Column M (`BRAND`). |
+| **`<BRAND>`** ⭐ | **Visible** | Main brand additional discount schedule (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LEYPARTS`, `LUK`, `LUMAX`, `MERITOR`, or `RDH`; `IN` invoices only, `IN + CN` pure net total in `TOTAL SALE`). Active sheet on opening. | Red tab color (`#FF0000`). Row 1 underlined title. Column K (blue fill), Column L (peach fill). Partial returns in Red text with Green `GROSS AMNT`. `MERITOR` includes green Column M (`BRAND`). |
 | **`Sheet`** | **Visible** | Working SAP B1 mapping table joining invoice lines with `SPO_CODES`, `BRAND_MASTER`, destination `Warehouse`, `NumAtCard`, and W/O VAT values. | Header on Row 1 (`#1F4E3D`), data from Row 2 (`freeze_panes = "A2"`). |
 | **`H`** | **Visible** | SAP B1 DTW Credit Memo Header (`ORIN`) import template (**218 columns**, 2 header rows + data rows, matching `REEF_006.xlsx`). | `Series = 113`, `DocType = dDocument_Items`, `CardCode`, `DocDate`/`DocDueDate`/`TaxDate`, `NumAtCard`, `SalesPersonCode`, DSL trailing UDF columns. |
 | **`D`** | **Visible** | SAP B1 DTW Credit Memo Lines (`RIN1`) import template (**171 columns**, 2 header rows + data rows). | `ItemCode`, `UnitPrice` (`ADD VALUE / 1.18`), `TaxCode = VAT18`, `WarehouseCode` & `COGSCostingCode5` (`S03`/`S04` per brand), `COGSCostingCode` (brand), `COGSCostingCode2` (rep), `COGSCostingCode3 = D03`, `COGSCostingCode4` (`DSCA`→`DSA`, `DSCE`→`DSE`, `DSCT`→`DST`). |
@@ -225,7 +227,7 @@ Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT
    *   `python src/fully_automated_bot.py --month 10 --year 2026` — target a specific month/year.
    *   `python src/fully_automated_bot.py --headful` — run Chrome visibly for debugging.
    *   `python src/fully_automated_bot.py --download-only` — save raw files to `Sales_Raw_Data/` only.
-4. Open the generated per-brand workbooks in `reports\` (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`).
+4. Open the generated per-brand workbooks in `reports\` (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LEYPARTS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`).
 
 ### B. Cloud Automation (Google Apps Script + GitHub Actions)
 1. **GitHub Actions Workflow**: [.github/workflows/pipeline.yml](../.github/workflows/pipeline.yml) installs dependencies, runs `src/fully_automated_bot.py` using Repository Secrets (`DSL_USER`, `DSL_PASS`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `SAP_MASTER_SHEET_ID`, SMTP/email secrets), and uploads reports as the `dsl-discount-reports` artifact.

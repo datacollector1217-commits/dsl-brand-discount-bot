@@ -161,12 +161,24 @@ def _format_percent_num_fmt(rate):
 def _is_cash_discount(disc_pct, cash_rates):
     return any(abs(float(disc_pct) - float(r)) < 1e-6 for r in cash_rates)
 
-def _load_google_report_rules():
+def _effective_gross_up_rates(brand_label, rules):
+    """Merge global cash discount rates with any per-brand allowed invoice discount percentages."""
+    base = tuple(rules.get("cash_discount_rates") or ())
+    brand_allowed = (rules.get("brand_allowed_inv_discs") or {}).get(
+        str(brand_label or "").strip().upper(), ()
+    )
+    if not brand_allowed:
+        return base
+    return tuple(dict.fromkeys((*base, *(float(r) for r in brand_allowed))))
+
+def _load_google_report_rules(excel_master=None):
     import convert_to_sap_dtw
-    rules = convert_to_sap_dtw.fetch_report_rules()
+    rules = convert_to_sap_dtw.fetch_report_rules(excel_master=excel_master)
     source_desc = rules["source_desc"]
+    tiered_groups = set((rules.get("brand_tiers") or {}).keys())
     groups_summary = ", ".join(
-        f"{g}[{rules['brand_warehouses'][g]}]" for g, _ in rules["brand_groups"]
+        f"{g}[{rules['brand_warehouses'][g]}{'/TIERED' if g in tiered_groups else ''}]"
+        for g, _ in rules["brand_groups"]
     )
     log(
         f"Loaded {len(rules['brand_groups'])} active Report Group(s) from {source_desc}: {groups_summary}."
@@ -186,6 +198,70 @@ def _resolve_brand_discount(brand_label, brand_rates):
         f"Brand '{brand_label}' is missing 'Discount %' in Google Sheets BRAND_MASTER — "
         "process aborted (fallbacks are disabled)."
     )
+
+def _evaluate_invoice_discount_row(
+    brand_label,
+    disc_pct,
+    clean_total_sale,
+    brand_min_threshold,
+    invoice_amnt_with_vat,
+    rules,
+):
+    """
+    Evaluate tier/flat discount rules and invoice-discount exclusions for one sales row.
+    Returns (is_excluded, excl_reason, sort_key, gross_amnt, add_dis_rate, should_gross_up).
+    """
+    from decimal import Decimal
+
+    key = str(brand_label or "").strip().upper()
+    cash_discount_rates = tuple(rules.get("cash_discount_rates") or ())
+    brand_tiers = rules.get("brand_tiers") or {}
+    tiers = brand_tiers.get(key)
+
+    if disc_pct < 0.0:
+        return True, "Negative Discount", "1", invoice_amnt_with_vat, 0.0, False
+
+    if tiers:
+        allowed_all = _effective_gross_up_rates(key, rules)
+        matched_tier = next(
+            (t for t in sorted(tiers, key=lambda x: x["min_sales"], reverse=True)
+             if clean_total_sale >= t["min_sales"]),
+            None,
+        )
+        if matched_tier is None:
+            if disc_pct > 0.0 and not _is_cash_discount(disc_pct, allowed_all):
+                return True, "Already Discounted", "1", invoice_amnt_with_vat, 0.0, False
+            return True, "Below Threshold", "2", invoice_amnt_with_vat, 0.0, False
+
+        target_dec = Decimal(str(matched_tier["target_rate"]))
+        net_existing = bool(matched_tier.get("net_existing_disc"))
+        tier_allowed = tuple(matched_tier.get("allowed_inv_disc_rates") or ()) if net_existing else cash_discount_rates
+
+        if disc_pct > 0.0:
+            if not _is_cash_discount(disc_pct, tier_allowed):
+                return True, "Already Discounted", "1", invoice_amnt_with_vat, 0.0, False
+            if net_existing:
+                effective_dec = target_dec - (Decimal(str(disc_pct)) / Decimal("100"))
+                if effective_dec <= Decimal("0"):
+                    return True, "Already Discounted", "1", invoice_amnt_with_vat, 0.0, False
+                gross_amnt = invoice_amnt_with_vat / (100.0 - disc_pct) * 100.0
+                return False, "", "", gross_amnt, float(effective_dec), True
+            gross_amnt = invoice_amnt_with_vat / (100.0 - disc_pct) * 100.0
+            return False, "", "", gross_amnt, float(target_dec), True
+
+        return False, "", "", invoice_amnt_with_vat, float(target_dec), False
+
+    # Flat-rate brand from BRAND_MASTER
+    add_dis_rate = _resolve_brand_discount(brand_label, rules["brand_rates"])
+    if disc_pct > 0.0 and not _is_cash_discount(disc_pct, cash_discount_rates):
+        return True, "Already Discounted", "1", invoice_amnt_with_vat, 0.0, False
+    if clean_total_sale < brand_min_threshold:
+        return True, "Below Threshold", "2", invoice_amnt_with_vat, 0.0, False
+
+    if disc_pct > 0.0 and _is_cash_discount(disc_pct, cash_discount_rates):
+        gross_amnt = invoice_amnt_with_vat / (100.0 - disc_pct) * 100.0
+        return False, "", "", gross_amnt, add_dis_rate, True
+    return False, "", "", invoice_amnt_with_vat, add_dis_rate, False
 
 def clean_folders():
     for d in [DOWNLOAD_DIR, RAW_DATA_DIR]:
@@ -864,40 +940,41 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
             disc_pct = float(row["Discount%"])
             cus_key = str(cus_code).strip().upper()
             rep_key = str(rep_code).strip().upper()
+            invoice_amnt_with_vat = row["Lineamntwithvat"]
 
             # Exclusion priority: 1) Excluded Customer/SPO from Google Sheet (using sheet Reason),
-            # 2) Already Discounted / Negative Discount, 3) Below Threshold
+            # 2) Already Discounted / Negative Discount, 3) Below Threshold (or tier evaluation)
             if cus_key in excluded_cus_codes:
                 is_excluded = True
                 excl_reason = excluded_cus_reasons.get(cus_key, "Excluded Customer")
                 sort_key = "3"
+                gross_amnt = invoice_amnt_with_vat
+                add_dis_rate = 0.0
+                should_gross_up = False
             elif rep_key in excluded_reps:
                 is_excluded = True
                 excl_reason = excluded_rep_reasons.get(rep_key, "Excluded SPO")
                 sort_key = "3"
-            elif disc_pct > 0.0 and not _is_cash_discount(disc_pct, cash_discount_rates):
-                is_excluded = True
-                excl_reason = "Already Discounted"
-                sort_key = "1"
-            elif disc_pct < 0.0:
-                is_excluded = True
-                excl_reason = "Negative Discount"
-                sort_key = "1"
-            elif clean_total_sale < brand_min_threshold:
-                is_excluded = True
-                excl_reason = "Below Threshold"
-                sort_key = "2"
-                
-            invoice_amnt_with_vat = row["Lineamntwithvat"]
-            if _is_cash_discount(disc_pct, cash_discount_rates):
-                divisor = 100.0 - disc_pct
-                gross_amnt = invoice_amnt_with_vat / divisor * 100.0
-            else:
                 gross_amnt = invoice_amnt_with_vat
-            add_dis_rate = _resolve_brand_discount(
-                effective_brand, brand_discount_rates
-            )
-            add_value = gross_amnt * add_dis_rate
+                add_dis_rate = 0.0
+                should_gross_up = False
+            else:
+                (
+                    is_excluded,
+                    excl_reason,
+                    sort_key,
+                    gross_amnt,
+                    add_dis_rate,
+                    should_gross_up,
+                ) = _evaluate_invoice_discount_row(
+                    brand_label=effective_brand,
+                    disc_pct=disc_pct,
+                    clean_total_sale=clean_total_sale,
+                    brand_min_threshold=brand_min_threshold,
+                    invoice_amnt_with_vat=invoice_amnt_with_vat,
+                    rules=rules,
+                )
+            add_value = gross_amnt * add_dis_rate if not is_excluded else 0.0
             
             row_dict = {
                 "Cus.code": cus_code,
@@ -912,6 +989,7 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
                 "GROSS AMNT": gross_amnt,
                 "ADD DIS": add_dis_rate,
                 "ADD VALUE": add_value,
+                "Should_Gross_Up": should_gross_up,
                 "Brand_Group": brand_name,
                 "BRAND": brand_val,
                 "Excl_Reason": excl_reason,
@@ -975,10 +1053,9 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
                 for col_idx in range(1, len(vals) + 1):
                     c = brand_sheet._cells[(current_row, col_idx)]
                     c.font = default_font
-                    if col_idx == 10:
+                    if col_idx == 10 and row.get("Should_Gross_Up"):
                         disc_pct = float(row["Discount%"])
-                        if _is_cash_discount(disc_pct, cash_discount_rates):
-                            c.value = f"=I{current_row}/{100.0 - disc_pct:g}*100"
+                        c.value = f"=I{current_row}/{100.0 - disc_pct:g}*100"
                     elif col_idx == 12:
                         c.value = f"=J{current_row}*K{current_row}"
                         
@@ -1390,7 +1467,20 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
 
                 diff = vat_val - cn_val
                 if diff > 0:
-                    row_dict["GROSS AMNT"] = diff
+                    row_brand = row_dict.get("BRAND") or sheet_name
+                    disc_val = (
+                        float(row_dict.get("Discount%"))
+                        if col_discount and row_dict.get("Discount%") is not None
+                        else 0.0
+                    )
+                    effective_gross_rates = _effective_gross_up_rates(row_brand, rules)
+                    orig_gross_val = row_dict.get("GROSS AMNT")
+                    should_gross = _is_cash_discount(disc_val, effective_gross_rates) or (
+                        isinstance(orig_gross_val, str) and orig_gross_val.startswith("=") and disc_val > 0.0
+                    )
+                    row_dict["GROSS AMNT"] = (
+                        diff / (100.0 - disc_val) * 100.0 if should_gross else diff
+                    )
                     row_dict["IS_RETURN"] = True
                     kept_rows_data.append(row_dict)
                 else:
@@ -1421,7 +1511,8 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
                 orig_gross_val = row_dict.get("GROSS AMNT")
                 if isinstance(orig_gross_val, str) and orig_gross_val.startswith("="):
                     disc_val = float(row_dict.get("Discount%")) if col_discount and row_dict.get("Discount%") is not None else 0.0
-                    if _is_cash_discount(disc_val, cash_discount_rates):
+                    effective_gross_rates = _effective_gross_up_rates(row_dict.get("BRAND") or sheet_name, rules)
+                    if _is_cash_discount(disc_val, effective_gross_rates):
                         divisor_str = f"{100.0 - disc_val:g}"
                         vals[col_gross - 1] = f"=I{current_row}/{divisor_str}*100"
                     else:
@@ -1727,63 +1818,90 @@ def aggregate_brand_deductions(excel_paths, rules=None):
 
         print(f"[{sys.argv[0]}] Loading Excel report data from: {excel_path}")
         wb = openpyxl.load_workbook(excel_path, data_only=True)
-
-        for s_name in brand_order:
-            if s_name not in wb.sheetnames:
-                continue
-
-            ws = wb[s_name]
-            headers = {}
-            for col_idx in range(1, ws.max_column + 1):
-                val = ws.cell(row=3, column=col_idx).value
-                if val is not None:
-                    headers[str(val).strip()] = col_idx
-
-            col_docnum  = headers.get("Docnum")
-            col_inv_vat = headers.get("INVOICE AMNT WITH VAT")
-            col_add_dis = headers.get("ADD DIS")
-            col_gross   = headers.get("GROSS AMNT")
-            col_add_val = headers.get("ADD VALUE")
-
-            if not col_add_val or not col_inv_vat or not col_gross or not col_add_dis:
-                print(f"Warning: Missing required columns in sheet {s_name}.")
-                continue
-
-            brand_sum = 0.0
-            for r in range(4, ws.max_row + 1):
-                docnum_val = ws.cell(row=r, column=col_docnum).value if col_docnum else None
-                if docnum_val == "Grand Total" or docnum_val is None:
+        wb_formulas = openpyxl.load_workbook(excel_path, data_only=False)
+        try:
+            for s_name in brand_order:
+                if s_name not in wb.sheetnames:
                     continue
 
-                inv_amt   = ws.cell(row=r, column=col_inv_vat).value
-                add_dis   = ws.cell(row=r, column=col_add_dis).value
-                gross_val = ws.cell(row=r, column=col_gross).value
-                add_val   = ws.cell(row=r, column=col_add_val).value
+                ws = wb[s_name]
+                ws_f = wb_formulas[s_name]
+                headers = {}
+                for col_idx in range(1, ws.max_column + 1):
+                    val = ws.cell(row=3, column=col_idx).value
+                    if val is not None:
+                        headers[str(val).strip()] = col_idx
 
-                if inv_amt is None:
+                col_docnum  = headers.get("Docnum")
+                col_disc    = headers.get("Discount%")
+                col_inv_vat = headers.get("INVOICE AMNT WITH VAT")
+                col_add_dis = headers.get("ADD DIS")
+                col_gross   = headers.get("GROSS AMNT")
+                col_add_val = headers.get("ADD VALUE")
+                col_brand   = headers.get("BRAND")
+
+                if not col_add_val or not col_inv_vat or not col_gross or not col_add_dis:
+                    print(f"Warning: Missing required columns in sheet {s_name}.")
                     continue
 
-                if isinstance(add_val, (int, float)):
-                    brand_sum += float(add_val)
-                    continue
+                brand_sum = 0.0
+                for r in range(4, ws.max_row + 1):
+                    docnum_val = ws.cell(row=r, column=col_docnum).value if col_docnum else None
+                    if docnum_val == "Grand Total" or docnum_val is None:
+                        continue
 
-                try:
-                    inv_amt_val = float(inv_amt)
-                except Exception:
-                    continue
+                    inv_amt   = ws.cell(row=r, column=col_inv_vat).value
+                    add_dis   = ws.cell(row=r, column=col_add_dis).value
+                    gross_val = ws.cell(row=r, column=col_gross).value
+                    add_val   = ws.cell(row=r, column=col_add_val).value
 
-                if add_dis is None:
-                    raise ValueError(
-                        f"Missing ADD DIS value on sheet '{s_name}' row {r} in '{excel_path}' (no fallback allowed)."
-                    )
-                add_dis_val = float(add_dis)
-                gross_amt = float(gross_val) if isinstance(gross_val, (int, float)) else inv_amt_val
-                brand_sum += gross_amt * add_dis_val
+                    if inv_amt is None:
+                        continue
 
-            raw_totals[s_name] = raw_totals.get(s_name, 0.0) + brand_sum
-            print(f"  -> Brand '{s_name}' aggregated additional discount total: LKR {brand_sum:,.2f}")
+                    if isinstance(add_val, (int, float)):
+                        brand_sum += float(add_val)
+                        continue
 
-        wb.close()
+                    try:
+                        inv_amt_val = float(inv_amt)
+                    except Exception:
+                        continue
+
+                    if add_dis is None:
+                        raise ValueError(
+                            f"Missing ADD DIS value on sheet '{s_name}' row {r} in '{excel_path}' (no fallback allowed)."
+                        )
+                    add_dis_val = float(add_dis)
+                    if isinstance(gross_val, (int, float)):
+                        gross_amt = float(gross_val)
+                    else:
+                        gross_formula = ws_f.cell(row=r, column=col_gross).value
+                        fml_match = (
+                            re.match(
+                                r"^=\s*[A-Za-z]+\d+\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*\*\s*100(?:\.0+)?\s*$",
+                                gross_formula.strip(),
+                            )
+                            if isinstance(gross_formula, str)
+                            else None
+                        )
+                        if fml_match:
+                            gross_amt = inv_amt_val / float(fml_match.group(1)) * 100.0
+                        else:
+                            row_brand = (ws.cell(row=r, column=col_brand).value if col_brand else s_name) or s_name
+                            disc_raw = ws.cell(row=r, column=col_disc).value if col_disc else 0.0
+                            disc_pct = float(disc_raw) if isinstance(disc_raw, (int, float)) else 0.0
+                            effective_rates = _effective_gross_up_rates(row_brand, rules)
+                            if disc_pct > 0.0 and _is_cash_discount(disc_pct, effective_rates):
+                                gross_amt = inv_amt_val / (100.0 - disc_pct) * 100.0
+                            else:
+                                gross_amt = inv_amt_val
+                    brand_sum += gross_amt * add_dis_val
+
+                raw_totals[s_name] = raw_totals.get(s_name, 0.0) + brand_sum
+                print(f"  -> Brand '{s_name}' aggregated additional discount total: LKR {brand_sum:,.2f}")
+        finally:
+            wb.close()
+            wb_formulas.close()
 
     return {b: raw_totals[b] for b in brand_order if b in raw_totals}
 

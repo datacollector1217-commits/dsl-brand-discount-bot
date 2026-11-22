@@ -9,7 +9,7 @@ This document presents a step-by-step walkthrough of the **DSL Brand Discount Re
 *   **Delivered to**: Credit Department
 *   **Department**: `DSL - Auto Parts` (`value="Spares"`, tag `"DSL"`)
 *   **Master Sheet**: `DSL SAP B1 MASTER DATA` (`19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`)
-*   **Active Brand Groups (Live from `BRAND_MASTER`)**: `GABRIEL`, `GOGO`, `KLN FILTERS` *(excludes `KLN`)*, `LUK`, `LUMAX`, `MERITOR` (`MERITOR` + `MERITOR CLUTCH`), `RDH`
+*   **Active Brand Groups (Live from `BRAND_MASTER`)**: `GABRIEL`, `GOGO`, `KLN FILTERS` *(excludes `KLN`)*, `LEYPARTS` *(tiered `BRAND_TIERS`: `25,000 -> 10%`, `200,000 -> 15%` net of `5%/10%`)*, `LUK`, `LUMAX`, `MERITOR` (`MERITOR` + `MERITOR CLUTCH`), `RDH`
 
 ---
 
@@ -120,6 +120,7 @@ driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
     *   `LUMAX` (`50,000` / `5%` / `S03`)
     *   `MERITOR` (`MERITOR` + `MERITOR CLUTCH` combined, `100,000` / `5%` / `S03`, 13th green `BRAND` column)
     *   `RDH` (`50,000` / `5%` / `S03`)
+    *   `LEYPARTS` (`TIERED` via `BRAND_TIERS`: `25,000+` -> `10%`, `200,000+` -> `15%`, net of allowed `5%`/`10%` invoice discounts / `S03`)
 
 **Key Code Snippet (100% Live from Google Sheets `BRAND_MASTER`)**:
 ```python
@@ -180,12 +181,13 @@ elif clean_total_sale < brand_min_threshold:
 *   **System Action**: Calls [src/convert_to_sap_dtw.py](../src/convert_to_sap_dtw.py) (`append_sap_dtw_sheets_to_workbook(..., insert_after=prefix)`) on each brand report to insert:
     *   **`Sheet`** (Visible): Working lookup table (`freeze_panes = "A2"`).
     *   **`H`** (Visible): 218-column `ORIN` header template (`Series = 113`, `NumAtCard = <Docnum> <pct>%  ADD BRAND WISE <MONTH>`, `SalesPersonCode` from `SPO_CODES`).
-    *   **`D`** (Visible): 171-column `RIN1` lines template (`UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` and `COGSCostingCode5` set strictly from each brand's `BRAND_MASTER` Column I: `S04` for `KLN FILTERS`, `S03` for `GOGO`/`GABRIEL`/`LUK`/`MERITOR`/`LUMAX`/`RDH`).
+    *   **`D`** (Visible): 171-column `RIN1` lines template (`UnitPrice = ADD VALUE / 1.18`, `TaxCode = VAT18`, `COGSCostingCode3 = D03`, `COGSCostingCode4` mapped `DSCA`→`DSA`/`DSCE`→`DSE`/`DSCT`→`DST`, and both `WarehouseCode` and `COGSCostingCode5` set strictly from each brand's `BRAND_MASTER` Column I: `S04` for `KLN FILTERS`, `S03` for `GABRIEL`/`GOGO`/`LEYPARTS`/`LUK`/`LUMAX`/`MERITOR`/`RDH`).
 
 *   **Final Output Files (`reports/`)**:
     *   📁 `reports\GABRIEL - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\GOGO - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\KLN FILTERS - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
+    *   📁 `reports\LEYPARTS - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\LUK - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\LUMAX - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`
     *   📁 `reports\MERITOR - BRAND DISCOUNT REPORT - <MONTH YEAR>.xlsx`

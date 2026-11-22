@@ -49,8 +49,10 @@ MASTER_TABS: tuple[str, ...] = (
     "SETTINGS",
     "SAP_SETTINGS",
 )
-OPTIONAL_SETTINGS_TABS: tuple[str, ...] = ()
+OPTIONAL_SETTINGS_TABS: tuple[str, ...] = ("BRAND_TIERS",)
 WORKING_SHEET_NAME = "Sheet"
+
+TIERED_DISCOUNT_KEYWORDS: frozenset[str] = frozenset({"TIERED", "TIER"})
 
 # Forbidden fallback keys — if any of these are populated in SETTINGS / SAP_SETTINGS, abort immediately.
 FORBIDDEN_FALLBACK_KEYS: tuple[str, ...] = (
@@ -288,6 +290,16 @@ class ConvertedRecord:
 
 
 @dataclass(frozen=True)
+class BrandDiscountTier:
+    """Single net-sales tier bracket and invoice-discount netting rule for a brand."""
+
+    min_sales: float
+    target_rate: Decimal
+    net_existing_disc: bool = False
+    allowed_inv_disc_rates: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True)
 class MasterConfig:
     """Dynamic Brand, SPO, and SAP B1 settings loaded strictly live from Google Sheets."""
 
@@ -317,6 +329,9 @@ class MasterConfig:
     has_sap_settings_tab: bool = True
     has_excluded_customers_tab: bool = True
     has_excluded_spo_tab: bool = True
+    brand_tiers: dict[str, tuple[BrandDiscountTier, ...]] = field(default_factory=dict)
+    brand_allowed_inv_discs: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    has_brand_tiers_tab: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +360,7 @@ def _load_env_file() -> None:
         from dotenv import load_dotenv
     except ImportError:
         return
-    for env_dir in _search_dirs(Path.cwd(), PROJECT_ROOT, PROJECT_ROOT / "config", SCRIPT_DIR):
+    for env_dir in _search_dirs(Path.cwd(), PROJECT_ROOT, PROJECT_ROOT / "config", SCRIPT_DIR / "config", SCRIPT_DIR):
         env_path = env_dir / ".env"
         if env_path.is_file():
             load_dotenv(env_path, override=False)
@@ -373,7 +388,7 @@ def _find_first_file(env_keys: tuple[str, ...], patterns: tuple[str, ...]) -> Pa
                 raise FileNotFoundError(f"Credential file in {key} not found: {path}")
             return path
 
-    for folder in _search_dirs(Path.cwd(), PROJECT_ROOT / "config", PROJECT_ROOT, SCRIPT_DIR):
+    for folder in _search_dirs(Path.cwd(), PROJECT_ROOT / "config", PROJECT_ROOT, SCRIPT_DIR / "config", SCRIPT_DIR):
         for pattern in patterns:
             matches = sorted(p for p in folder.glob(pattern) if p.is_file())
             if matches:
@@ -464,6 +479,56 @@ def _create_sheets_session(
     )
 
 
+def _overlay_formatted_rate_list_cells(
+    tables: dict[str, list[list[Any]]],
+    formatted_tables: dict[str, list[list[Any]]],
+) -> None:
+    """Use Google Sheets formatted text for rate-list cells (e.g. '5, 10') that Sheets may auto-parse as dates."""
+    if "BRAND_TIERS" in tables and "BRAND_TIERS" in formatted_tables:
+        raw_rows = tables["BRAND_TIERS"]
+        fmt_rows = formatted_tables["BRAND_TIERS"]
+        col_idx: int | None = None
+        header_idx: int | None = None
+        for idx, row in enumerate(raw_rows[:5]):
+            cleaned = [str(c).strip() if c is not None else "" for c in row]
+            if "Allowed Invoice Disc %" in cleaned:
+                header_idx = idx
+                col_idx = cleaned.index("Allowed Invoice Disc %")
+                break
+        if header_idx is not None and col_idx is not None:
+            for r_idx in range(header_idx + 1, min(len(raw_rows), len(fmt_rows))):
+                fmt_row = fmt_rows[r_idx]
+                if col_idx < len(fmt_row):
+                    fmt_val = fmt_row[col_idx]
+                    if fmt_val is not None and str(fmt_val).strip() != "":
+                        while len(raw_rows[r_idx]) <= col_idx:
+                            raw_rows[r_idx].append("")
+                        raw_rows[r_idx][col_idx] = str(fmt_val).strip()
+
+    if "SETTINGS" in tables and "SETTINGS" in formatted_tables:
+        raw_rows = tables["SETTINGS"]
+        fmt_rows = formatted_tables["SETTINGS"]
+        key_idx: int | None = None
+        val_idx: int | None = None
+        header_idx = None
+        for idx, row in enumerate(raw_rows[:5]):
+            cleaned = [str(c).strip() if c is not None else "" for c in row]
+            if "Setting Key" in cleaned and "Value" in cleaned:
+                header_idx = idx
+                key_idx = cleaned.index("Setting Key")
+                val_idx = cleaned.index("Value")
+                break
+        if header_idx is not None and key_idx is not None and val_idx is not None:
+            for r_idx in range(header_idx + 1, min(len(raw_rows), len(fmt_rows))):
+                raw_row = raw_rows[r_idx]
+                fmt_row = fmt_rows[r_idx]
+                if key_idx < len(raw_row) and str(raw_row[key_idx]).strip().upper() == "CASH_DISCOUNT_RATES":
+                    if val_idx < len(fmt_row) and fmt_row[val_idx] is not None and str(fmt_row[val_idx]).strip() != "":
+                        while len(raw_row) <= val_idx:
+                            raw_row.append("")
+                        raw_row[val_idx] = str(fmt_row[val_idx]).strip()
+
+
 def fetch_google_sheet_tables(
     spreadsheet_id: str,
     reauth: bool = False,
@@ -501,19 +566,38 @@ def fetch_google_sheet_tables(
             params.append(("key", api_key))
 
         resp = session.get(url, params=params, timeout=30)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Google Sheets API error ({resp.status_code}) reading spreadsheet '{spreadsheet_id}': {resp.text}"
+            )
+
+        payload = resp.json()
+        value_ranges = payload.get("valueRanges", [])
+        tables: dict[str, list[list[Any]]] = {}
+        for tab, value_range in zip(tabs_to_fetch, value_ranges):
+            tables[tab] = value_range.get("values", [])
+
+        formatted_tabs = [t for t in ("BRAND_TIERS", "SETTINGS") if t in tables]
+        if formatted_tabs:
+            fmt_params: list[tuple[str, str]] = [
+                ("ranges", f"'{tab}'!A1:Z") for tab in formatted_tabs
+            ]
+            fmt_params.append(("valueRenderOption", "FORMATTED_VALUE"))
+            if api_key:
+                fmt_params.append(("key", api_key))
+            fmt_resp = session.get(url, params=fmt_params, timeout=30)
+            if fmt_resp.status_code != 200:
+                raise RuntimeError(
+                    f"Google Sheets API error ({fmt_resp.status_code}) reading formatted values for '{spreadsheet_id}': {fmt_resp.text}"
+                )
+            fmt_tables = {
+                tab: vr.get("values", [])
+                for tab, vr in zip(formatted_tabs, fmt_resp.json().get("valueRanges", []))
+            }
+            _overlay_formatted_rate_list_cells(tables, fmt_tables)
     finally:
         session.close()
 
-    if resp.status_code != 200:
-        raise RuntimeError(
-            f"Google Sheets API error ({resp.status_code}) reading spreadsheet '{spreadsheet_id}': {resp.text}"
-        )
-
-    payload = resp.json()
-    value_ranges = payload.get("valueRanges", [])
-    tables: dict[str, list[list[Any]]] = {}
-    for tab, value_range in zip(tabs_to_fetch, value_ranges):
-        tables[tab] = value_range.get("values", [])
     return tables, f"Google Sheets API ({spreadsheet_id} via {auth_mode})"
 
 
@@ -595,11 +679,162 @@ def parse_discount_rate(raw_val: Any) -> Decimal:
     return val
 
 
+def _first_non_empty(row: dict[str, Any], aliases: tuple[str, ...]) -> Any:
+    """Return the first non-blank value among column aliases in a master row."""
+    for col in aliases:
+        if col in row and row[col] is not None and str(row[col]).strip() != "":
+            return row[col]
+    return None
+
+
+def _is_tiered_discount_marker(raw_val: Any) -> bool:
+    """Return True when a BRAND_MASTER Discount % cell delegates rules to BRAND_TIERS."""
+    return raw_val is not None and str(raw_val).strip().upper() in TIERED_DISCOUNT_KEYWORDS
+
+
+def _parse_strict_bool_flag(raw_val: Any, field_name: str, context: str) -> bool:
+    """Strictly parse Y/N boolean flag from Google Sheets with zero silent fallbacks."""
+    if raw_val is None or str(raw_val).strip() == "":
+        raise ValueError(
+            f"Required boolean column '{field_name}' is blank in {context} (fallbacks are disabled)."
+        )
+    if isinstance(raw_val, bool):
+        return raw_val
+    text = str(raw_val).strip().upper()
+    if text in {"Y", "YES", "TRUE", "1"}:
+        return True
+    if text in {"N", "NO", "FALSE", "0"}:
+        return False
+    raise ValueError(
+        f"Invalid boolean value '{raw_val}' in '{field_name}' of {context}; expected 'Y' or 'N'."
+    )
+
+
+def _parse_rate_tuple_value(
+    raw_val: Any,
+    context: str,
+) -> tuple[float, ...]:
+    """Parse percentage list like '5, 10', '5%, 10%', or 'NONE' into float percentages (e.g. (5.0, 10.0))."""
+    if raw_val is None or str(raw_val).strip() == "":
+        return ()
+    if isinstance(raw_val, (date, datetime)):
+        raise ValueError(
+            f"Date value {raw_val!r} found in {context}; format the spreadsheet cell as Plain Text "
+            "(e.g. '5, 10') so Google Sheets / Excel does not auto-convert it to a date."
+        )
+    if str(raw_val).strip().upper() in {"NONE", "OFF", "NO", "-"}:
+        return ()
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        val = float(raw_val)
+        if val <= 0:
+            return ()
+        pct = val * 100.0 if 0 < val < 1 else val
+        if pct >= 100.0:
+            raise ValueError(
+                f"Invalid percentage value {raw_val!r} (parsed as {pct:g}%) in {context}. "
+                "If entered as '5, 10' in Google Sheets, format the cell as Plain Text so it is not stored as a date serial."
+            )
+        return (pct,)
+
+    rates: list[float] = []
+    for tok in re.split(r"[,;\n]+", str(raw_val)):
+        raw_tok = tok.strip()
+        if not raw_tok:
+            continue
+        has_pct = raw_tok.endswith("%")
+        cleaned = raw_tok.rstrip("%").strip()
+        try:
+            fval = float(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid percentage token '{tok}' in {context}: {exc}") from exc
+        if fval <= 0:
+            continue
+        pct = fval if has_pct or fval >= 1 else fval * 100.0
+        if pct >= 100.0:
+            raise ValueError(
+                f"Invalid percentage token '{tok}' (parsed as {pct:g}%) in {context}; expected 0 < rate < 100."
+            )
+        rates.append(pct)
+    return tuple(dict.fromkeys(rates))
+
+
+def _parse_brand_tiers_tab(
+    tables: dict[str, Any],
+    source_desc: str,
+) -> dict[str, tuple[BrandDiscountTier, ...]]:
+    """Parse optional BRAND_TIERS sheet into {BRAND_GROUP: sorted tuple[BrandDiscountTier, ...]}."""
+    if "BRAND_TIERS" not in tables or not tables["BRAND_TIERS"]:
+        return {}
+
+    required_cols = (
+        "Brand Group",
+        "Min Net Sales",
+        "Target Discount %",
+        "Net Existing Disc",
+        "Allowed Invoice Disc %",
+    )
+    rows = _extract_table_dicts(tables["BRAND_TIERS"], "BRAND_TIERS", required_cols)
+    tiers_by_group: dict[str, list[BrandDiscountTier]] = {}
+
+    for row in rows:
+        if not _is_active_flag(row.get("Active")):
+            continue
+        group_raw = row.get("Brand Group")
+        if group_raw is None or str(group_raw).strip() == "":
+            continue
+        brand_group = str(group_raw).strip().upper()
+        ctx = f"BRAND_TIERS ('{brand_group}') in '{source_desc}'"
+
+        min_raw = row.get("Min Net Sales")
+        if min_raw is None or str(min_raw).strip() == "":
+            raise ValueError(f"Missing 'Min Net Sales' in {ctx} (fallbacks disabled).")
+        min_sales = float(str(min_raw).replace(",", "").strip())
+        if min_sales < 0:
+            raise ValueError(f"Negative 'Min Net Sales' ({min_sales}) in {ctx}.")
+
+        target_raw = row.get("Target Discount %")
+        if target_raw is None or str(target_raw).strip() == "":
+            raise ValueError(f"Missing 'Target Discount %' in {ctx} (fallbacks disabled).")
+        target_rate = parse_discount_rate(target_raw)
+        if target_rate <= Decimal("0"):
+            raise ValueError(f"'Target Discount %' must be > 0 in {ctx}, got {target_raw!r}.")
+
+        net_existing_disc = _parse_strict_bool_flag(row.get("Net Existing Disc"), "Net Existing Disc", ctx)
+        allowed_rates = _parse_rate_tuple_value(row.get("Allowed Invoice Disc %"), context=ctx)
+        if net_existing_disc and not allowed_rates:
+            raise ValueError(
+                f"When 'Net Existing Disc' is 'Y' in {ctx}, 'Allowed Invoice Disc %' must list at least "
+                "one positive percentage (e.g. '5, 10') — fallbacks are disabled."
+            )
+
+        tiers_by_group.setdefault(brand_group, []).append(
+            BrandDiscountTier(
+                min_sales=min_sales,
+                target_rate=target_rate,
+                net_existing_disc=net_existing_disc,
+                allowed_inv_disc_rates=allowed_rates,
+            )
+        )
+
+    validated: dict[str, tuple[BrandDiscountTier, ...]] = {}
+    for group_name, tier_list in tiers_by_group.items():
+        sorted_tiers = tuple(sorted(tier_list, key=lambda t: t.min_sales))
+        seen_mins: set[float] = set()
+        for tier in sorted_tiers:
+            if tier.min_sales in seen_mins:
+                raise ValueError(
+                    f"Duplicate Min Net Sales threshold ({tier.min_sales:g}) for '{group_name}' in BRAND_TIERS."
+                )
+            seen_mins.add(tier.min_sales)
+        validated[group_name] = sorted_tiers
+    return validated
+
+
 def build_master_config_from_tables(
     tables: dict[str, list[list[Any]]] | dict[str, Any],
     source_desc: str,
 ) -> MasterConfig:
-    """Validate and parse all 6 required Google Sheets master tabs strictly with zero fallbacks."""
+    """Validate and parse all required master tabs (plus optional BRAND_TIERS) strictly with zero fallbacks."""
     missing_tabs = [tab for tab in MASTER_TABS if tab not in tables or not tables[tab]]
     if missing_tabs:
         raise ValueError(
@@ -622,6 +857,8 @@ def build_master_config_from_tables(
     brand_warehouses: dict[str, str] = {}
     group_raw_brands: dict[str, list[str]] = {}
     canonical_count_by_group: dict[str, set[str]] = {}
+    tiered_group_names: set[str] = set()
+    tiered_brand_keys: set[str] = set()
     alias_pairs_pending: list[tuple[str, tuple[str, str], Decimal | None, float | None, str | None]] = []
 
     for r in _extract_table_dicts(
@@ -638,26 +875,20 @@ def build_master_config_from_tables(
         canonical_key = str(brand_raw).strip().upper()
         brand_lookup[canonical_key] = pair
 
-        rate_raw = next(
-            (r[col] for col in DISCOUNT_COLUMN_ALIASES if col in r and r[col] is not None and str(r[col]).strip() != ""),
-            None,
-        )
-        discount_rate = parse_discount_rate(rate_raw) if rate_raw is not None else None
+        rate_raw = _first_non_empty(r, DISCOUNT_COLUMN_ALIASES)
+        is_tiered = _is_tiered_discount_marker(rate_raw)
+        discount_rate = None if (rate_raw is None or is_tiered) else parse_discount_rate(rate_raw)
         if discount_rate is not None:
             brand_discounts[canonical_key] = discount_rate
+        elif is_tiered:
+            tiered_brand_keys.add(canonical_key)
 
-        thresh_raw = next(
-            (r[col] for col in THRESHOLD_COLUMN_ALIASES if col in r and r[col] is not None and str(r[col]).strip() != ""),
-            None,
-        )
+        thresh_raw = _first_non_empty(r, THRESHOLD_COLUMN_ALIASES)
         thresh_val = float(str(thresh_raw).replace(",", "").strip()) if thresh_raw is not None else None
         if thresh_val is not None:
             brand_thresholds[canonical_key] = thresh_val
 
-        whs_raw = next(
-            (r[col] for col in WAREHOUSE_COLUMN_ALIASES if col in r and r[col] is not None and str(r[col]).strip() != ""),
-            None,
-        )
+        whs_raw = _first_non_empty(r, WAREHOUSE_COLUMN_ALIASES)
         whs_val = str(whs_raw).strip().upper() if whs_raw is not None else None
         if whs_val:
             brand_warehouses[canonical_key] = whs_val
@@ -671,10 +902,10 @@ def build_master_config_from_tables(
                     aliases_list.append(cleaned_alias)
                     alias_pairs_pending.append((cleaned_alias, pair, discount_rate, thresh_val, whs_val))
 
-        # Any row with Discount % or Min Sales Threshold set is an active discount report brand (all 3 required).
-        if discount_rate is not None or thresh_val is not None:
+        # Any row with Discount % (flat or TIERED) or Min Sales Threshold is an active discount report brand.
+        if is_tiered or discount_rate is not None or thresh_val is not None:
             missing_fields = []
-            if discount_rate is None:
+            if not is_tiered and discount_rate is None:
                 missing_fields.append("Discount %")
             if thresh_val is None:
                 missing_fields.append("Min Sales Threshold")
@@ -685,9 +916,13 @@ def build_master_config_from_tables(
                     f"Active report brand '{canonical_key}' in BRAND_MASTER is missing required column(s): "
                     f"{missing_fields} — process aborted (fallbacks are disabled)."
                 )
-            assert discount_rate is not None and thresh_val is not None and whs_val is not None
+            assert thresh_val is not None and whs_val is not None
             group_name = aliases_list[0] if aliases_list else canonical_key
-            brand_discounts.setdefault(group_name, discount_rate)
+            if is_tiered:
+                tiered_group_names.add(group_name)
+            else:
+                assert discount_rate is not None
+                brand_discounts.setdefault(group_name, discount_rate)
             brand_thresholds.setdefault(group_name, thresh_val)
             brand_warehouses.setdefault(group_name, whs_val)
             canonical_count_by_group.setdefault(group_name, set()).add(canonical_key)
@@ -712,6 +947,60 @@ def build_master_config_from_tables(
         raise ValueError(
             f"BRAND_MASTER in '{source_desc}' has no brands configured with 'Discount %' & 'Min Sales Threshold' — process aborted."
         )
+
+    has_brand_tiers_tab = "BRAND_TIERS" in tables and bool(tables["BRAND_TIERS"])
+    parsed_tiers_by_group = _parse_brand_tiers_tab(tables, source_desc)
+
+    for tiered_group in sorted(tiered_group_names):
+        if tiered_group not in parsed_tiers_by_group:
+            raise ValueError(
+                f"Brand '{tiered_group}' has Discount % = 'TIERED' in BRAND_MASTER, "
+                f"but no active rows exist for it in BRAND_TIERS of '{source_desc}' — "
+                "process aborted (fallbacks are disabled)."
+            )
+        tiers = parsed_tiers_by_group[tiered_group]
+        min_tier_sales = tiers[0].min_sales
+        master_thresh = brand_thresholds[tiered_group]
+        if abs(min_tier_sales - master_thresh) > 1e-6:
+            raise ValueError(
+                f"Tiered brand '{tiered_group}' lowest Min Net Sales in BRAND_TIERS ({min_tier_sales:g}) "
+                f"does not match BRAND_MASTER Min Sales Threshold ({master_thresh:g}) — "
+                "update Google Sheets so both thresholds agree."
+            )
+
+    for tier_group in sorted(parsed_tiers_by_group):
+        if tier_group not in tiered_group_names:
+            raise ValueError(
+                f"BRAND_TIERS defines active rules for '{tier_group}', but BRAND_MASTER does not "
+                f"configure '{tier_group}' with Discount % = 'TIERED' — process aborted."
+            )
+
+    # Reject mixed flat + TIERED brands inside the same Report Group
+    for group_name in tiered_group_names:
+        if any(rb in brand_discounts for rb in group_raw_brands.get(group_name, ())):
+            raise ValueError(
+                f"Report group '{group_name}' mixes flat Discount % and TIERED brands in BRAND_MASTER — process aborted."
+            )
+
+    brand_tiers: dict[str, tuple[BrandDiscountTier, ...]] = {}
+    brand_allowed_inv_discs: dict[str, tuple[float, ...]] = {}
+    for group_name, tiers in parsed_tiers_by_group.items():
+        allowed_all = tuple(
+            dict.fromkeys(
+                r
+                for t in tiers
+                if t.net_existing_disc
+                for r in t.allowed_inv_disc_rates
+            )
+        )
+        all_keys = [group_name, *group_raw_brands.get(group_name, ())]
+        for key in all_keys:
+            brand_tiers.setdefault(key, tiers)
+            if allowed_all:
+                brand_allowed_inv_discs.setdefault(key, allowed_all)
+    for tkey in tiered_brand_keys:
+        if tkey in brand_discounts:
+            brand_discounts.pop(tkey, None)
 
     report_brand_groups: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
         (g, tuple(group_raw_brands[g])) for g in sorted(group_raw_brands.keys())
@@ -755,22 +1044,7 @@ def build_master_config_from_tables(
                 f"Required setting '{key}' is missing/blank in Google Sheets SETTINGS "
                 "(set to 'NONE' to disable cash discount gross-up; fallbacks are disabled)."
             )
-        if str(raw_val).strip().upper() in {"NONE", "OFF", "NO", "-"}:
-            return ()
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-            val = float(raw_val)
-            if val <= 0:
-                return ()
-            return (val * 100.0 if 0 < val < 1 else val,)
-        rates: list[float] = []
-        for tok in re.split(r"[,;\n]+", str(raw_val)):
-            cleaned = tok.strip().rstrip("%").strip()
-            if not cleaned:
-                continue
-            fval = float(cleaned)
-            if fval > 0:
-                rates.append(fval)
-        return tuple(rates)
+        return _parse_rate_tuple_value(raw_val, context=f"SETTINGS[{key}]")
 
     vat_div_raw = settings_map.get("VAT_DIVISOR")
     vat_pct_raw = settings_map.get("VAT_PERCENT")
@@ -870,6 +1144,9 @@ def build_master_config_from_tables(
         has_sap_settings_tab=True,
         has_excluded_customers_tab=True,
         has_excluded_spo_tab=True,
+        brand_tiers=brand_tiers,
+        brand_allowed_inv_discs=brand_allowed_inv_discs,
+        has_brand_tiers_tab=has_brand_tiers_tab,
     )
 
 
@@ -885,17 +1162,34 @@ def load_master_from_google_sheets(
 def fetch_report_rules(
     sheet_id: str | None = None,
     reauth: bool = False,
+    excel_master: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Fetch all brand groups, discounts, thresholds, warehouses, exclusions, and SAP settings live from Google Sheets."""
+    """Fetch all brand groups, discounts, thresholds, tiers, warehouses, exclusions, and SAP settings."""
     _load_env_file()
-    resolved_id = extract_spreadsheet_id(sheet_id)
-    cfg = load_master_from_google_sheets(resolved_id, reauth=reauth)
+    excel_path = Path(excel_master).expanduser().resolve() if excel_master else None
+    cfg = _load_master_config(sheet_id=sheet_id, excel_master=excel_path, reauth=reauth)
     return {
         "brand_groups": [(g, list(brands)) for g, brands in cfg.report_brand_groups],
         "multi_brand_groups": set(cfg.multi_brand_groups),
         "brand_rates": {brand: float(rate) for brand, rate in cfg.brand_discounts.items()},
         "brand_thresholds": dict(cfg.brand_thresholds),
         "brand_warehouses": dict(cfg.brand_warehouses),
+        "brand_tiers": {
+            brand: [
+                {
+                    "min_sales": t.min_sales,
+                    "target_rate": float(t.target_rate),
+                    "net_existing_disc": t.net_existing_disc,
+                    "allowed_inv_disc_rates": list(t.allowed_inv_disc_rates),
+                }
+                for t in tiers
+            ]
+            for brand, tiers in cfg.brand_tiers.items()
+        },
+        "brand_allowed_inv_discs": {
+            brand: list(rates) for brand, rates in cfg.brand_allowed_inv_discs.items()
+        },
+        "has_brand_tiers_tab": cfg.has_brand_tiers_tab,
         "cash_discount_rates": cfg.cash_discount_rates,
         "excluded_customers": cfg.excluded_customers,
         "excluded_reps": cfg.excluded_reps,
@@ -1148,8 +1442,9 @@ def parse_brand_sheet(
     ws_values: openpyxl.worksheet.worksheet.Worksheet | None,
     fixed_brand: str | None,
     cash_discount_rates: tuple[float, ...] = (),
+    brand_allowed_inv_discs: dict[str, tuple[float, ...]] | None = None,
 ) -> list[DiscountSourceRow]:
-    """Parse one brand detail sheet ('BI TVS', '3BS', 'WABCO') into DiscountSourceRows."""
+    """Parse one brand detail sheet (e.g. 'GABRIEL', '3BS', 'LEYPARTS') into DiscountSourceRows."""
     rows_f = list(ws_formulas.iter_rows(values_only=True))
     rows_v = list(ws_values.iter_rows(values_only=True)) if ws_values else rows_f
     if len(rows_f) < 4 or not rows_f[2]:
@@ -1185,8 +1480,17 @@ def parse_brand_sheet(
         if docnum_raw is None:
             continue
 
+        raw_brand_cell = fixed_brand if fixed_brand is not None else rf[col["BRAND"]]
+        if raw_brand_cell is None or str(raw_brand_cell).strip() == "":
+            continue
+        brand = str(raw_brand_cell).strip().upper()
+
+        effective_gross_rates = tuple(
+            dict.fromkeys((*cash_discount_rates, *(brand_allowed_inv_discs or {}).get(brand, ())))
+        )
+
         add_dis = _to_decimal(rv[col["ADD DIS"]]) or _to_decimal(rf[col["ADD DIS"]])
-        gross_amnt = _resolve_gross_amount(rf, rv, col, cash_discount_rates=cash_discount_rates)
+        gross_amnt = _resolve_gross_amount(rf, rv, col, cash_discount_rates=effective_gross_rates)
         add_value = _to_decimal(rv[col["ADD VALUE"]])
         if add_value is None:
             if gross_amnt is None or add_dis is None:
@@ -1198,11 +1502,6 @@ def parse_brand_sheet(
         if add_dis is None or add_value == 0:
             continue
 
-        brand = (
-            fixed_brand
-            if fixed_brand is not None
-            else str(rf[col["BRAND"]]).strip().upper()
-        )
         parsed.append(
             DiscountSourceRow(
                 cus_code=str(cus_raw).strip().upper(),
@@ -1315,11 +1614,40 @@ def build_dtw_records(
         item_code, costing_code_1 = resolve_brand_master(src.brand, master_config)
         costing_code_4 = to_cost_center_customer(src.cus_code)
 
-        sheet_rate = master_config.brand_discounts.get(src.brand.strip().upper())
-        effective_add_dis = sheet_rate if sheet_rate is not None else src.add_dis
-        if sheet_rate is not None and src.gross_amnt is not None and src.add_value != 0:
-            effective_add_value = src.gross_amnt * effective_add_dis
+        brand_key = src.brand.strip().upper()
+        sheet_rate = master_config.brand_discounts.get(brand_key)
+        tier_rules = master_config.brand_tiers.get(brand_key)
+        if sheet_rate is not None:
+            effective_add_dis = sheet_rate
+            if src.gross_amnt is not None and src.add_value != 0:
+                effective_add_value = src.gross_amnt * effective_add_dis
+            else:
+                effective_add_value = src.add_value
+        elif tier_rules:
+            valid_rates: set[Decimal] = set()
+            for t in tier_rules:
+                valid_rates.add(round_half_up(t.target_rate, 6))
+                if t.net_existing_disc:
+                    for inv_r in t.allowed_inv_disc_rates:
+                        netted = t.target_rate - (Decimal(str(inv_r)) / Decimal("100"))
+                        if netted > Decimal("0"):
+                            valid_rates.add(round_half_up(netted, 6))
+            rounded_src_rate = round_half_up(src.add_dis, 6)
+            if rounded_src_rate not in valid_rates:
+                expected_str = ", ".join(format_discount_percent(v) for v in sorted(valid_rates))
+                raise ValueError(
+                    f"Unexpected ADD DIS rate {format_discount_percent(src.add_dis)} on Docnum {src.docnum} "
+                    f"({src.source_sheet}) for tiered brand '{src.brand}'. "
+                    f"Allowed rates from BRAND_TIERS: [{expected_str}]."
+                )
+            effective_add_dis = rounded_src_rate.normalize()
+            effective_add_value = (
+                src.gross_amnt * effective_add_dis
+                if (src.gross_amnt is not None and src.add_value != 0)
+                else src.add_value
+            )
         else:
+            effective_add_dis = src.add_dis
             effective_add_value = src.add_value
 
         pct_str = format_discount_percent(effective_add_dis)
@@ -1638,6 +1966,7 @@ def _extract_report_inputs_from_wb(
             ws_values=None,
             fixed_brand=effective_fixed_brand,
             cash_discount_rates=master_config.cash_discount_rates,
+            brand_allowed_inv_discs=master_config.brand_allowed_inv_discs,
         )
         source_rows.extend(rows)
         sheet_counts[sheet_name] = len(rows)
@@ -1761,6 +2090,7 @@ def _build_summary_dict(
         "embedded": embedded,
         "master_source": master_config.master_source,
         "brand_discounts_from_sheet": len(master_config.brand_discounts),
+        "brand_tiers_from_sheet": len(master_config.brand_tiers),
         "has_settings_tab": master_config.has_settings_tab,
         "vat_divisor": float(master_config.vat_divisor),
         "supplemented_reps": supplemented_reps,
@@ -1844,8 +2174,12 @@ def _print_summary(summary: dict[str, Any]) -> None:
     print("=" * 68)
     print(f"Input Report   : {summary['input_path']}")
     print(f"Master Source  : {summary['master_source']}")
-    if summary.get("brand_discounts_from_sheet"):
-        print(f"Discount % Col : Loaded live from Google Sheet BRAND_MASTER ({summary['brand_discounts_from_sheet']} brand/alias keys)")
+    if summary.get("brand_discounts_from_sheet") or summary.get("brand_tiers_from_sheet"):
+        print(
+            f"Discount Rules : Loaded live from Google Sheet BRAND_MASTER/BRAND_TIERS "
+            f"({summary.get('brand_discounts_from_sheet', 0)} flat keys, "
+            f"{summary.get('brand_tiers_from_sheet', 0)} tiered keys)"
+        )
     else:
         print("Discount % Col : NOTE - No 'Discount %' column populated in BRAND_MASTER yet; using report ADD DIS")
     mode_desc = f"Embedded sheets ({WORKING_SHEET_NAME}, H, D) after ADD DIS" if summary.get("embedded") else "Standalone workbook"
@@ -1946,8 +2280,33 @@ def main() -> int:
         print(f"Active SPO Codes : {len(cfg.rep_map)} ({', '.join(sorted(cfg.rep_map)[:8])}, ...)")
         print(f"Active Brand Keys: {len(cfg.brand_lookup)}")
         print(f"Report Groups    : {len(cfg.report_brand_groups)} "
-              + ", ".join(f"{g}[{cfg.brand_warehouses[g]}]" for g, _ in cfg.report_brand_groups))
-        print(f"Discount % Keys  : {len(cfg.brand_discounts)}")
+              + ", ".join(
+                  f"{g}[{cfg.brand_warehouses[g]}{'/TIERED' if g in cfg.brand_tiers else ''}]"
+                  for g, _ in cfg.report_brand_groups
+              ))
+        print(f"Discount % Keys  : {len(cfg.brand_discounts)} flat, {len(cfg.brand_tiers)} tiered")
+        if cfg.has_brand_tiers_tab:
+            active_group_names = {g for g, _ in cfg.report_brand_groups}
+            tier_parts = []
+            tier_row_count = 0
+            for grp, tlist in sorted(cfg.brand_tiers.items()):
+                if grp not in active_group_names:
+                    continue
+                tier_row_count += len(tlist)
+                brackets = ", ".join(
+                    f">={t.min_sales:,.0f}->{format_discount_percent(t.target_rate)}"
+                    + (
+                        f"[net {','.join(f'{r:g}%' for r in t.allowed_inv_disc_rates)}]"
+                        if t.net_existing_disc
+                        else ""
+                    )
+                    for t in tlist
+                )
+                tier_parts.append(f"{grp}({brackets})")
+            tiers_status = f"Loaded ({tier_row_count} active tier row(s): {'; '.join(tier_parts)})"
+        else:
+            tiers_status = "Not present (no TIERED brands)"
+        print(f"BRAND_TIERS Tab  : {tiers_status}")
         print(f"EXCLUDED_CUSTS   : Loaded ({len(cfg.excluded_customers)} codes: {', '.join(cfg.excluded_customers) or '(none)'})")
         print(f"EXCLUDED_SPO     : Loaded ({len(cfg.excluded_reps)} codes: {', '.join(cfg.excluded_reps) or '(none)'})")
         print(f"SETTINGS Tab     : Loaded (CashDisc={cfg.cash_discount_rates}, no fallbacks)")

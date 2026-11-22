@@ -59,8 +59,10 @@ Double-click `run_all.bat` or run `python src/fully_automated_bot.py` from the p
 | **`LUMAX`** | `LUMAX` | `DSAS20635` | `B148` | `50,000` | `5%` | `S03` |
 | **`MERITOR`** | `MERITOR` + `MERITOR CLUTCH` | `DSAS20624` / `DSAS20913` | `B150` / `B245` | `100,000` *(combined)* | `5%` | `S03` |
 | **`RDH`** | `RDH` | `DSAS20629` | `B152` | `50,000` | `5%` | `S03` |
+| **`LEYPARTS`** *(tiered)* | `LEYPARTS` | `DSAS20697` | `B146` | `25,000` / `200,000` | `TIERED` (`10%` / `15%` net `5%, 10`) | `S03` |
 
 *   **Multi-Brand Combination (`MERITOR`)**: `MERITOR` and `MERITOR CLUTCH` are consolidated into one brand group (`MULTI_BRAND_GROUPS = {"3BS", "MERITOR"}`). Combined net sales across both brands determine threshold eligibility (`100,000`), and Column M (`BRAND`, light green fill `#C1F0C8`) preserves each invoice's exact sub-brand for SAP DTW `ItemCode` and `COGSCostingCode2` mapping.
+*   **Tiered & Netted Rules (`LEYPARTS` via `BRAND_TIERS`)**: `BRAND_MASTER` sets `Discount % = TIERED` and `Min Sales Threshold = 25000`, while `BRAND_TIERS` sets `< 25,000 -> Below Threshold`, `25,000 <= net < 200,000 -> 10%`, and `>= 200,000 -> 15%`, with `Net Existing Disc = Y` and `Allowed Invoice Disc % = 5, 10`. Eligible `5%`/`10%` invoices gross up `GROSS AMNT` (`=I{row}/95*100` or `=I{row}/90*100`) and net `ADD DIS = target_rate - disc%` (while `disc% >= target_rate`, e.g. `10%` on a `<200k` customer, goes to `NON ARCH` as `Already Discounted`). Partial CN returns on those rows deduct CN first and then gross up `(inv_with_vat - cn_val) / (100 - disc%) * 100`.
 
 ### 5. Summary, Detail & `NON ARCH` Sheet Generation (Per Brand Workbook)
 
@@ -121,7 +123,7 @@ And displays **4 visible tabs** in exact order:
 
 Both `src/fully_automated_bot.py` and `src/convert_to_sap_dtw.py` enforce hard aborts (`ValueError`) whenever fallback behavior is attempted or required master fields are incomplete:
 *   `SAP_SETTINGS` must **never** contain `WAREHOUSE_CODE` or `COSTING_CODE_5`.
-*   Every processed brand in `BRAND_MASTER` must explicitly specify `ItemCode`, `Brand Costing Code`, `Discount %`, `Min Sales Threshold`, and `Warehouse Code`.
+*   Every processed brand in `BRAND_MASTER` must explicitly specify `ItemCode`, `Brand Costing Code`, `Discount %` (percentage or `TIERED`), `Min Sales Threshold`, and `Warehouse Code` (and any `TIERED` brand must have matching active bracket rows in `BRAND_TIERS`).
 *   `SPO_CODES`, `BRAND_MASTER`, `EXCLUDED_CUSTOMERS`, and `EXCLUDED_SPO` must all be present in Google Sheets.
 *   Verify anytime with: `python src/convert_to_sap_dtw.py --test-sheets`.
 
