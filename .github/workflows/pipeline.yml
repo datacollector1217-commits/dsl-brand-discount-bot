@@ -43,6 +43,8 @@ jobs:
           CREDIT_CONTROL_EMAIL: ""
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python src/fully_automated_bot.py
 
@@ -52,3 +54,21 @@ jobs:
           name: dsl-discount-reports
           path: reports/* - BRAND DISCOUNT REPORT - *.xlsx
           if-no-files-found: error
+
+      - name: Send Telegram alert on workflow failure (fallback)
+        if: failure() && env.TELEGRAM_ALERT_SENT != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            MSG=$(printf "🚨 <b>DSL Brand Discount Report — Workflow FAILED</b>\n📍 <b>Workflow:</b> %s\n🌿 <b>Branch:</b> %s\n🔗 <a href=\"%s\">View GitHub Actions Run</a>" "$GITHUB_WORKFLOW" "$GITHUB_REF_NAME" "$RUN_URL")
+            for CHAT_ID in $(echo "$TELEGRAM_CHAT_ID" | tr ',;' ' '); do
+              curl -fsS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                --data-urlencode "chat_id=${CHAT_ID}" \
+                --data-urlencode "text=${MSG}" \
+                --data-urlencode "parse_mode=HTML" \
+                --data-urlencode "disable_web_page_preview=true" > /dev/null || true
+            done
+          fi

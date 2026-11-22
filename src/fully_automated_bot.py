@@ -1,5 +1,6 @@
 import os
 import copy
+import html
 import re
 import sys
 import time
@@ -17,6 +18,7 @@ from email.mime.base import MIMEBase
 from email.mime.image import MIMEImage
 from email import encoders
 import pandas as pd
+import requests
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Border, Side
 from openpyxl.worksheet.views import Selection
@@ -82,6 +84,10 @@ except ValueError:
     SMTP_PORT = 465
 SMTP_USER = os.environ.get("SMTP_USER")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD")
+
+# --- TELEGRAM ALERT CONFIGURATIONS (OPTIONAL) ---
+TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
 
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -2284,15 +2290,153 @@ def send_email_report(excel_paths, rules=None):
         if EMAIL_METHOD.lower() == "outlook":
             try:
                 send_via_outlook(paths, brand_data, month_year, rules=rules)
+                dispatch_desc = f"Sent via Outlook ({len(paths)} attachment(s))"
             except Exception as outlook_err:
                 print(f"Warning: Outlook dispatch failed ({outlook_err}). Falling back to SMTP...")
                 send_via_smtp(paths, brand_data, month_year, rules=rules)
+                dispatch_desc = f"Sent via SMTP fallback ({len(paths)} attachment(s))"
         else:
             send_via_smtp(paths, brand_data, month_year, rules=rules)
+            dispatch_desc = f"Sent via SMTP ({len(paths)} attachment(s))"
+
+        return month_year, brand_data, dispatch_desc
 
     except Exception as e:
         print(f"Error executing email pipeline: {e}")
         raise
+
+# ================= TELEGRAM ALERT UTILITIES =================
+
+def _format_duration(seconds):
+    total_sec = max(0, int(round(seconds)))
+    mins, secs = divmod(total_sec, 60)
+    if mins >= 60:
+        hrs, mins = divmod(mins, 60)
+        return f"{hrs}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{seconds:.1f}s"
+
+
+def _get_github_run_url():
+    server = (os.environ.get("GITHUB_SERVER_URL") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    run_id = (os.environ.get("GITHUB_RUN_ID") or "").strip()
+    if server and repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return None
+
+
+def _mark_github_telegram_sent():
+    github_env = (os.environ.get("GITHUB_ENV") or "").strip()
+    if not github_env:
+        return
+    try:
+        with open(github_env, "a", encoding="utf-8") as env_f:
+            env_f.write("TELEGRAM_ALERT_SENT=true\n")
+    except Exception:
+        pass
+
+
+def send_telegram_alert(message_html, token=None, chat_id=None):
+    """Send an HTML-formatted Telegram Bot alert to one or more comma-separated chat IDs."""
+    eff_token = (token if token is not None else TELEGRAM_BOT_TOKEN).strip()
+    eff_chat_raw = (chat_id if chat_id is not None else TELEGRAM_CHAT_ID).strip()
+    if not eff_token or not eff_chat_raw:
+        log("Telegram alert skipped (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not configured).")
+        return False
+
+    chat_ids = [c.strip() for c in re.split(r"[,;\s]+", eff_chat_raw) if c.strip()]
+    if not chat_ids:
+        log("Telegram alert skipped (no valid chat ID found in TELEGRAM_CHAT_ID).")
+        return False
+
+    url = f"https://api.telegram.org/bot{eff_token}/sendMessage"
+    trimmed_msg = message_html if len(message_html) <= 4000 else (message_html[:3980] + "\n... (truncated)")
+    any_sent = False
+
+    for cid in chat_ids:
+        try:
+            resp = requests.post(
+                url,
+                json={
+                    "chat_id": cid,
+                    "text": trimmed_msg,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=15,
+            )
+            if resp.status_code == 200 and resp.json().get("ok"):
+                any_sent = True
+                log(f"Telegram alert sent to chat_id={cid}.")
+            else:
+                log(f"Warning: Telegram API error for chat_id={cid} (HTTP {resp.status_code}): {resp.text[:300]}")
+        except Exception as tg_err:
+            log(f"Warning: Failed to send Telegram alert to chat_id={cid}: {tg_err}")
+
+    if any_sent:
+        _mark_github_telegram_sent()
+    return any_sent
+
+
+def _build_telegram_success_message(
+    month_year,
+    brand_data,
+    dtw_records_total,
+    dtw_wo_vat_total,
+    report_count,
+    elapsed_sec,
+    email_status,
+    rules=None,
+):
+    brand_display_names = {}
+    if rules:
+        multi_groups = set(rules.get("multi_brand_groups", ()))
+        for grp_name, raw_brands in rules.get("brand_groups", ()):
+            if grp_name in multi_groups:
+                brand_display_names[grp_name] = " | ".join(raw_brands)
+
+    grand_total = sum(brand_data.values())
+    run_url = _get_github_run_url()
+    env_label = "GitHub Actions" if run_url else "Local Workstation"
+
+    lines = [
+        "✅ <b>DSL Brand Discount Report — Completed</b>",
+        f"📅 <b>Period:</b> {html.escape(str(month_year))}",
+        f"🖥 <b>Source:</b> {env_label}",
+        f"⏱ <b>Duration:</b> {html.escape(_format_duration(elapsed_sec))}",
+        f"📦 <b>Reports:</b> {report_count} workbooks ({dtw_records_total:,} SAP DTW records)",
+        f"📧 <b>Email:</b> {html.escape(str(email_status))}",
+        "",
+        "<b>Brandwise Summary (LKR)</b>",
+    ]
+    for brand, val in brand_data.items():
+        disp = brand_display_names.get(brand, brand)
+        lines.append(f"• {html.escape(str(disp))}: <code>{val:,.2f}</code>")
+    lines.append(f"<b>Grand Total:</b> <code>{grand_total:,.2f}</code>")
+    lines.append(f"<b>W/O VAT Total:</b> <code>{dtw_wo_vat_total:,.2f}</code>")
+    if run_url:
+        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View GitHub Actions Run</a>')
+    return "\n".join(lines)
+
+
+def _build_telegram_error_message(stage, error_msg, elapsed_sec):
+    run_url = _get_github_run_url()
+    env_label = "GitHub Actions" if run_url else "Local Workstation"
+    err_text = str(error_msg).strip()
+    if len(err_text) > 1500:
+        err_text = err_text[:1500] + "\n... (truncated)"
+    lines = [
+        "🚨 <b>DSL Brand Discount Report — FAILED</b>",
+        f"📍 <b>Stage:</b> {html.escape(str(stage))}",
+        f"🖥 <b>Source:</b> {env_label}",
+        f"⏱ <b>Elapsed:</b> {html.escape(_format_duration(elapsed_sec))}",
+        f"❌ <b>Error:</b>\n<pre>{html.escape(err_text)}</pre>",
+    ]
+    if run_url:
+        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View GitHub Actions Run</a>')
+    return "\n".join(lines)
 
 # ================= MAIN EXECUTION PIPELINE =================
 
@@ -2300,20 +2444,38 @@ def main():
     cli_args = {a.lower() for a in sys.argv[1:]}
     headless = not bool(cli_args & {"--headful", "--visible", "visible", "headful"})
     download_only = bool(cli_args & {"--download-only", "--download"})
+    test_telegram = bool(cli_args & {"--test-telegram"})
     dept_tag = DEPARTMENTS[0]["tag"]
 
-    required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS"]
-    if not download_only:
-        required_vars.extend(["COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"])
-        if EMAIL_METHOD.lower() == "smtp":
-            required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
-    _require_env_vars(*required_vars)
+    if test_telegram:
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+            raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env or environment to test Telegram alerts.")
+        run_url = _get_github_run_url()
+        msg = (
+            "🔔 <b>DSL Brand Discount Bot — Test Alert</b>\n"
+            f"🕒 <b>Time:</b> {dt.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"🖥 <b>Source:</b> {'GitHub Actions' if run_url else 'Local Workstation'}\n"
+            "✅ Telegram alerts are configured and working."
+        )
+        ok = send_telegram_alert(msg)
+        if not ok:
+            sys.exit(1)
+        return
 
     start_time = time.time()
+    current_stage = "Configuration"
     log("=== STARTING FULLY AUTOMATED REPORT PIPELINE ===")
-            
+
     try:
+        required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS"]
+        if not download_only:
+            required_vars.extend(["COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"])
+            if EMAIL_METHOD.lower() == "smtp":
+                required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
+        _require_env_vars(*required_vars)
+
         # Step 1: Headless Downloader
+        current_stage = "MIS Portal Download"
         run_downloader(headless=headless)
 
         sales_raw_path = os.path.join(RAW_DATA_DIR, f"{dept_tag}_Sales_Raw.xlsx")
@@ -2322,18 +2484,28 @@ def main():
         if download_only:
             saved_dir = os.path.join(BASE_DIR, "Sales_Raw_Data")
             os.makedirs(saved_dir, exist_ok=True)
+            saved_names = []
             for raw_path in [sales_raw_path, cn_raw_path]:
                 if os.path.exists(raw_path):
                     dest_copy = os.path.join(saved_dir, os.path.basename(raw_path))
                     _remove_file_if_exists(dest_copy)
                     shutil.copy(raw_path, dest_copy)
+                    saved_names.append(os.path.basename(raw_path))
                     log(f"Saved downloaded raw file to: '{dest_copy}'")
                 else:
-                    log(f"Warning: Expected raw file not found: '{raw_path}'")
+                    raise FileNotFoundError(f"Expected raw file not found after download: '{raw_path}'")
+            elapsed_ok = time.time() - start_time
             log("=== DOWNLOAD-ONLY RUN COMPLETE ===")
+            send_telegram_alert(
+                "✅ <b>DSL Brand Discount Bot — Download Only Complete</b>\n"
+                f"📅 <b>Period:</b> {html.escape(START_DATE)} to {html.escape(END_DATE)}\n"
+                f"⏱ <b>Duration:</b> {html.escape(_format_duration(elapsed_ok))}\n"
+                f"📁 <b>Files:</b> {html.escape(', '.join(saved_names))}"
+            )
             return
-        
+
         # Step 2: Prepare raw files inside temporary work folder
+        current_stage = "Raw File Verification"
         log("Preparing raw files for processing...")
         os.makedirs(WORK_DIR, exist_ok=True)
 
@@ -2346,27 +2518,27 @@ def main():
             shutil.copy(sales_raw_path, target_sales_path)
             log("Copied Sales Raw file to work directory.")
         else:
-            log("Error: Sales Raw file not found! Pipeline aborted.")
-            return
+            raise FileNotFoundError("Sales Raw file not found after MIS portal download.")
 
         if os.path.exists(cn_raw_path):
             shutil.copy(cn_raw_path, target_cn_path)
             log("Copied Credit Notes Raw file to work directory.")
         else:
-            log("Error: Credit Notes Raw file not found! Pipeline aborted.")
-            return
+            raise FileNotFoundError("Credit Notes Raw file not found after MIS portal download.")
 
-        # Load live Google Sheets calculation rules once (BRAND_MASTER Discount % + SETTINGS)
+        # Load live Google Sheets calculation rules once (BRAND_MASTER Discount % + BRAND_TIERS + SETTINGS)
+        current_stage = "Google Sheets Master Load"
         report_rules = _load_google_report_rules()
 
         # Step 3: Credit Notes Processing (Level 2 Part 1 - shared across all brand reports)
+        current_stage = "Credit Notes Processing"
         cn_processed_path = os.path.join(WORK_DIR, f"{dept_tag} Credit Notes Details Processed.xlsx")
         success = run_credit_notes_processing(target_cn_path, cn_processed_path)
         if not success or not os.path.exists(cn_processed_path) or os.path.getsize(cn_processed_path) == 0:
-            log("Error: Credit Notes processing failed! Credit report was not generated. Pipeline aborted.")
-            return
+            raise RuntimeError("Credit Notes processing failed; processed credit report was not generated.")
 
         # Step 4: Preload raw Sales DataFrame once and process each brand group into its own workbook
+        current_stage = "Raw Sales Load"
         log(f"Loading raw sales data once from '{target_sales_path}'...")
         wb_probe = openpyxl.load_workbook(target_sales_path, read_only=True)
         raw_sheet_name = next(
@@ -2378,9 +2550,13 @@ def main():
 
         import convert_to_sap_dtw
         generated_files = []
+        dtw_records_total = 0
+        dtw_wo_vat_total = 0.0
         for group_tuple in report_rules["brand_groups"]:
             prefix = group_tuple[0]
             single_group = [group_tuple]
+
+            current_stage = f"Sales Processing ({prefix})"
             sales_processed_path = os.path.join(WORK_DIR, f"{prefix} Sales Details Processed.xlsx")
             success = run_sales_processing(
                 target_sales_path,
@@ -2391,9 +2567,9 @@ def main():
                 raw_sheet_name=raw_sheet_name,
             )
             if not success or not os.path.exists(sales_processed_path) or os.path.getsize(sales_processed_path) == 0:
-                log(f"Error: Sales processing failed for {prefix}!")
-                return
+                raise RuntimeError(f"Sales processing failed for brand group '{prefix}'.")
 
+            current_stage = f"Returns Processing ({prefix})"
             user_filename = run_returns_processing(
                 cn_processed_path,
                 sales_processed_path,
@@ -2401,44 +2577,58 @@ def main():
                 brand_groups=single_group,
             )
             if not user_filename or not os.path.exists(user_filename) or os.path.getsize(user_filename) == 0:
-                log(f"Error: Returns application failed for {prefix}!")
-                return
+                raise RuntimeError(f"Returns application failed for brand group '{prefix}'.")
 
-            try:
-                log(f"Embedding SAP B1 DTW sheets (Sheet, H, D) into '{user_filename}'...")
-                dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
-                    user_filename,
-                    posting_date=dt.now().date(),
-                    insert_after=prefix,
-                )
-                log(
-                    f"[{prefix}] Embedded {dtw_summary['total_records']} SAP DTW records "
-                    f"(ADD VALUE={dtw_summary['total_add_value']:,.2f}, "
-                    f"UnitPrice W/O VAT={dtw_summary['total_wo_rounded']:,.2f})."
-                )
-            except Exception as sap_err:
-                log(f"Error embedding SAP B1 DTW sheets for {prefix}: {sap_err}")
-                return
+            current_stage = f"SAP B1 DTW Embedding ({prefix})"
+            log(f"Embedding SAP B1 DTW sheets (Sheet, H, D) into '{user_filename}'...")
+            dtw_summary = convert_to_sap_dtw.append_sap_dtw_sheets_to_workbook(
+                user_filename,
+                posting_date=dt.now().date(),
+                insert_after=prefix,
+            )
+            dtw_records_total += int(dtw_summary["total_records"])
+            dtw_wo_vat_total += float(dtw_summary["total_wo_rounded"])
+            log(
+                f"[{prefix}] Embedded {dtw_summary['total_records']} SAP DTW records "
+                f"(ADD VALUE={dtw_summary['total_add_value']:,.2f}, "
+                f"UnitPrice W/O VAT={dtw_summary['total_wo_rounded']:,.2f})."
+            )
             generated_files.append(user_filename)
 
         # Step 6: Cleanup raw temporary files
+        current_stage = "Workspace Cleanup"
         run_workspace_cleanup()
         valid_reports = [p for p in generated_files if p and os.path.exists(p) and os.path.getsize(p) > 0]
-        
+        if not valid_reports:
+            raise RuntimeError("No final reports were generated or generated files are empty.")
+
         # Step 7: Send report email
-        try:
-            if valid_reports:
-                log(f"Dispatching report email for {len(valid_reports)} report(s)...")
-                send_email_report(valid_reports, rules=report_rules)
-            else:
-                log("Error: No final reports were generated or files are empty. Email will not be sent.")
-        except Exception as email_err:
-            log(f"Warning: Email pipeline failed: {email_err}")
-            
+        current_stage = "Email Dispatch"
+        log(f"Dispatching report email for {len(valid_reports)} report(s)...")
+        month_year, brand_data, email_status = send_email_report(valid_reports, rules=report_rules)
+
+        elapsed_ok = time.time() - start_time
         log("=== PIPELINE COMPLETION SUCCESSFUL ===")
-        
+
+        # Step 8: Send Telegram completion alert (optional; skips cleanly if unconfigured)
+        send_telegram_alert(
+            _build_telegram_success_message(
+                month_year=month_year,
+                brand_data=brand_data,
+                dtw_records_total=dtw_records_total,
+                dtw_wo_vat_total=dtw_wo_vat_total,
+                report_count=len(valid_reports),
+                elapsed_sec=elapsed_ok,
+                email_status=email_status,
+                rules=report_rules,
+            )
+        )
+
     except Exception as e:
-        log(f"Critical execution error: {e}")
+        elapsed_err = time.time() - start_time
+        log(f"Critical execution error at [{current_stage}]: {e}")
+        send_telegram_alert(_build_telegram_error_message(current_stage, e, elapsed_err))
+        sys.exit(1)
     finally:
         end_time = time.time()
         elapsed = end_time - start_time
