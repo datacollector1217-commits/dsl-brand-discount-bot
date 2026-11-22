@@ -1,8 +1,8 @@
 name: Run DSL Brandwise Discount Report Pipeline
 
 on:
-  # Triggered at ~07:58 AM IST on the 1st of each month via Apps Script (or manually from Actions tab).
-  # Duplicate GitHub cron schedule removed so only one ~08:00 AM IST email is sent per month.
+  # Triggered at exact 07:45 AM IST on the 1st of each month via Apps Script (or manually from Actions tab).
+  # Duplicate GitHub cron schedule removed so only one ~07:49 AM IST email is sent per month (off-peak MIS window).
   workflow_dispatch:
 
 concurrency:

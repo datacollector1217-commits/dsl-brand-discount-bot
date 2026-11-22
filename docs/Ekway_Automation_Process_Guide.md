@@ -231,9 +231,26 @@ Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT
 
 ### B. Cloud Automation (Google Apps Script + GitHub Actions)
 1. **GitHub Actions Workflow**: [.github/workflows/pipeline.yml](../.github/workflows/pipeline.yml) installs dependencies, runs `src/fully_automated_bot.py` using Repository Secrets (`DSL_USER`, `DSL_PASS`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `SAP_MASTER_SHEET_ID`, SMTP/email secrets), and uploads reports as the `dsl-discount-reports` artifact.
-2. **Google Apps Script Scheduler**: Triggers `workflow_dispatch` at **7:58 AM IST** on the 1st of every month so finalized email notifications arrive by **8:00 AM IST**.
+2. **Google Apps Script Scheduler**: Triggers `workflow_dispatch` at **exact 7:45 AM IST** on the 1st of every month via [scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs) (off-peak MIS portal window) so finalized email notifications arrive by **~7:49 AM IST** (before 8:00 AM peak hours).
 
-### C. Standalone SAP B1 DTW Verification & Refresh
+### C. Observed Runtime Benchmark (Off-Peak MIS Portal)
+
+> **Note:** Measured on GitHub Actions (`ubuntu-latest`, 8 active brand groups including tiered `LEYPARTS`) during **off-peak MIS portal hours** (non-peak server load). Running during business peak hours may increase MIS portal query/export duration.
+
+| Stage | Duration | Details |
+| :--- | ---: | :--- |
+| **MIS Portal Download (Total)** | **1m 48s (108s)** | **~54% of script runtime (off-peak MIS load)** |
+| ├─ ChromeDriver setup, login & navigation | 22s | Setup `10s`, login `6s`, report navigation `5s`, shutdown `1s` |
+| ├─ Sales report (`DSL_Sales_Raw.xlsx`) | 1m 13s (73s) | Query refresh `30s` + XLSX export/download `43s` |
+| └─ Credit Notes (`DSL_Credit_Notes_Raw.xlsx`) | 13s | Query refresh `4s` + XLSX export/download `9s` |
+| **Processing, SAP DTW & Email (Total)** | **1m 32s (92s)** | **~46% of script runtime** |
+| ├─ Google Sheets live master load | 1s | `SPO_CODES`, `BRAND_MASTER`, `BRAND_TIERS`, exclusions, settings |
+| ├─ Credit Notes (`DSR`/`ESR`) processing | 20s | Filter, sort, table resize & shared `Sheet1` pivot |
+| ├─ Raw sales load + 8 brands + SAP DTW | 56s | Single-pass load + 8 workbooks (`<BRAND>`, `Sheet`, `H`, `D`) |
+| └─ Email aggregation & SMTP send | 15s | Combined HTML summary + 8 workbook attachments |
+| **Total Script Runtime** | **3m 20s (200s)** | **~3m 50s total GitHub Actions job** (incl. runner setup & artifact upload) |
+
+### D. Standalone SAP B1 DTW Verification & Refresh
 *   **Verify Google Sheets Connection & No-Fallback Guardrails**:
     ```bash
     python src/convert_to_sap_dtw.py --test-sheets

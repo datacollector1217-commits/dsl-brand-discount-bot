@@ -158,5 +158,9 @@ Implemented as `run_downloader()` inside [`src/fully_automated_bot.py`](../src/f
 
 *   **Dynamic Date Range**: Automatically calculates the previous calendar month (`01/MM/YY` to last day), handling year rollovers cleanly, with optional `--month <M> --year <Y>` CLI overrides.
 *   **Department Selection**: Selects **`DSL - Auto Parts`** (`value="Spares"`, tag `"DSL"`) on both **Invoice Wise Sales Details** (`DSL_Sales_Raw.xlsx`) and **Credit Notes Detail Report - Dealer-Wise** (`DSL_Credit_Notes_Raw.xlsx`).
+*   **Observed Runtime (Off-Peak MIS Portal)**: Measured on GitHub Actions (`ubuntu-latest`, 8 active brands including `LEYPARTS`) during **off-peak MIS portal hours** (non-peak load — peak office hours may take longer):
+    *   **MIS Portal Download (`1m 48s` / `108s`)**: Chrome setup/login/navigation `22s`, Sales report `73s` (`30s` refresh + `43s` XLSX export), Credit Notes `13s` (`4s` refresh + `9s` XLSX export).
+    *   **Processing, SAP DTW & Email (`1m 32s` / `92s`)**: Google Sheets rules `1s`, Credit Notes processing `20s`, raw sales load + 8 brand workbooks & SAP DTW `56s`, email aggregation & SMTP dispatch (`8` attachments) `15s`.
+    *   **Total**: **`3m 20s` (`200s`)** script runtime (**`~3m 50s`** full GitHub Actions job including runner setup and artifact upload). Automated runs trigger via [`scripts/dsl_monthly_trigger.gs`](../scripts/dsl_monthly_trigger.gs) at **exact 7:45 AM IST** on the 1st of each month (off-peak MIS window) for **~7:49 AM IST** delivery.
 *   **PermissionError**: If a target workbook in `reports\` is open in Excel (`~$*.xlsx` lock file), close Excel and re-run.
 *   **Refresh SAP DTW Only**: Run `python src/convert_to_sap_dtw.py --no-prompt` to regenerate `Sheet`, `H`, and `D` tabs on existing workbooks in `reports\`.

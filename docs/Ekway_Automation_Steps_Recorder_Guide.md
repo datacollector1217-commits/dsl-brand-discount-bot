@@ -202,6 +202,19 @@ elif clean_total_sale < brand_min_threshold:
 
 ---
 
+## ⏱️ Observed Execution Timing (Off-Peak MIS Portal)
+*Measured on GitHub Actions (`ubuntu-latest`, 8 active brand groups including tiered `LEYPARTS`) during **off-peak MIS portal hours** (non-peak usage). Running during peak office hours may increase MIS portal query/download time; the monthly Apps Script trigger ([scripts/dsl_monthly_trigger.gs](../scripts/dsl_monthly_trigger.gs)) fires at **exact 7:45 AM IST** on the 1st of every month so finalized emails arrive around **~7:49 AM IST**.*
+
+| Pipeline Phase | Duration | Breakdown |
+| :--- | ---: | :--- |
+| **MIS Portal Download** | **1m 48s (108s)** | Chrome/login/nav `22s` + Sales (`DSL_Sales_Raw.xlsx`) `73s` (`30s` refresh + `43s` export) + Credit Notes (`DSL_Credit_Notes_Raw.xlsx`) `13s` (`4s` refresh + `9s` export) |
+| **Google Sheets & Credit Notes Processing** | **21s** | Live Google Sheets rules `1s` + `DSR`/`ESR` filtering & `Sheet1` pivot `20s` |
+| **8 Brand Reports & SAP B1 DTW Embedding** | **56s** | Single-pass raw load + per-brand processing, returns & `Sheet`/`H`/`D` tabs |
+| **Cleanup & Email Dispatch** | **15s** | `.tmp_work/` cleanup + HTML summary aggregation + SMTP send (`8` attachments) |
+| **Total Script Runtime** | **3m 20s (200s)** | **~3m 50s total GitHub Actions job** (including runner setup, `pip install` & artifact upload) |
+
+---
+
 ## 📈 Quality & Accuracy Controls
 1.  **Zero-Fallback Guardrails**: Aborts immediately on missing `BRAND_MASTER` warehouse/discount/threshold values or disallowed global fallback entries in `SAP_SETTINGS`.
 2.  **Live Master Audit**: Run `python src/convert_to_sap_dtw.py --test-sheets` anytime to verify Google Sheets connectivity and schema integrity.
