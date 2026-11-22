@@ -2390,52 +2390,31 @@ def _build_telegram_success_message(
     email_status,
     rules=None,
 ):
-    brand_display_names = {}
-    if rules:
-        multi_groups = set(rules.get("multi_brand_groups", ()))
-        for grp_name, raw_brands in rules.get("brand_groups", ()):
-            if grp_name in multi_groups:
-                brand_display_names[grp_name] = " | ".join(raw_brands)
-
-    grand_total = sum(brand_data.values())
     run_url = _get_github_run_url()
-    env_label = "GitHub Actions" if run_url else "Local Workstation"
-
     lines = [
-        "✅ <b>DSL Brand Discount Report — Completed</b>",
+        "✅ <b>DSL Brand Discount Bot — Completed</b>",
         f"📅 <b>Period:</b> {html.escape(str(month_year))}",
-        f"🖥 <b>Source:</b> {env_label}",
         f"⏱ <b>Duration:</b> {html.escape(_format_duration(elapsed_sec))}",
-        f"📦 <b>Reports:</b> {report_count} workbooks ({dtw_records_total:,} SAP DTW records)",
         f"📧 <b>Email:</b> {html.escape(str(email_status))}",
-        "",
-        "<b>Brandwise Summary (LKR)</b>",
     ]
-    for brand, val in brand_data.items():
-        disp = brand_display_names.get(brand, brand)
-        lines.append(f"• {html.escape(str(disp))}: <code>{val:,.2f}</code>")
-    lines.append(f"<b>Grand Total:</b> <code>{grand_total:,.2f}</code>")
-    lines.append(f"<b>W/O VAT Total:</b> <code>{dtw_wo_vat_total:,.2f}</code>")
     if run_url:
-        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View GitHub Actions Run</a>')
+        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View Run</a>')
     return "\n".join(lines)
 
 
 def _build_telegram_error_message(stage, error_msg, elapsed_sec):
     run_url = _get_github_run_url()
-    env_label = "GitHub Actions" if run_url else "Local Workstation"
-    err_text = str(error_msg).strip()
-    if len(err_text) > 1500:
-        err_text = err_text[:1500] + "\n... (truncated)"
+    err_text = " ".join(str(error_msg).strip().split())
+    if len(err_text) > 300:
+        err_text = err_text[:300] + "..."
     lines = [
-        "🚨 <b>DSL Brand Discount Report — FAILED</b>",
+        "🚨 <b>DSL Brand Discount Bot — FAILED</b>",
         f"📍 <b>Stage:</b> {html.escape(str(stage))}",
-        f"🖥 <b>Source:</b> {env_label}",
         f"⏱ <b>Elapsed:</b> {html.escape(_format_duration(elapsed_sec))}",
-        f"❌ <b>Error:</b>\n<pre>{html.escape(err_text)}</pre>",
+        f"❌ <b>Error:</b> <code>{html.escape(err_text)}</code>",
     ]
     if run_url:
-        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View GitHub Actions Run</a>')
+        lines.append(f'🔗 <a href="{html.escape(run_url, quote=True)}">View Run</a>')
     return "\n".join(lines)
 
 # ================= MAIN EXECUTION PIPELINE =================
