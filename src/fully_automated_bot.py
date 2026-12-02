@@ -1936,7 +1936,7 @@ def _get_logo_width(logo_path, target_height=72, default_width=72):
 
 
 def compose_html_body(brand_data, month_year, excel_paths, rules=None):
-    """Generate light/dark safe, mobile-friendly HTML email with DSL logo and DSL blue (#055EA7) theme."""
+    """Generate crisp light-mode, mobile-friendly HTML email with DSL logo and DSL blue (#055EA7) theme."""
     rules       = rules or _load_google_report_rules()
     paths       = _normalize_excel_paths(excel_paths)
     grand_total = sum(brand_data.values())
@@ -1948,17 +1948,18 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
 
     CSS = """
         <style>
+            :root{color-scheme:light only;supported-color-schemes:light only;}
             *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
-            body{font-family:'DM Sans','Segoe UI',sans-serif;background:#f1f5f9;padding:24px 12px;color:#334155;}
-            .email-wrapper{max-width:760px;margin:0 auto;background:#f1f5f9;}
-            .card{background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 4px rgba(0,0,0,.05);}
-            .header{background:#fff;padding:24px 28px 18px;border-bottom:1px solid #f1f5f9;}
+            body{font-family:'DM Sans','Segoe UI',sans-serif;background-color:#f1f5f9;padding:24px 12px;color:#334155;}
+            .email-wrapper{max-width:760px;margin:0 auto;background-color:#f1f5f9;}
+            .card{background-color:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 4px rgba(0,0,0,.05);}
+            .header{background-color:#ffffff;padding:24px 28px 18px;border-bottom:1px solid #f1f5f9;}
             .header-eyebrow{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#055EA7;margin-bottom:6px;}
             .header h1{font-size:21px;font-weight:700;color:#0f172a;margin-bottom:10px;letter-spacing:-.3px;line-height:1.25;}
             .badge-date{display:inline-block;padding:4px 11px;border-radius:4px;font-size:12px;font-weight:600;color:#334155;background-color:#f8fafc;border:1px solid #e2e8f0;margin-top:2px;}
             .logo-img{display:block;max-width:100%;height:auto;border:1px solid #e2e8f0;margin:0 auto;border-radius:8px;}
             .accent-bar{height:3px;width:100%;background-color:#055EA7;font-size:0;line-height:0;}
-            .content{padding:22px 28px;}
+            .content{padding:22px 28px;background-color:#ffffff;}
             .greeting-box{width:100%;background-color:#f8fafc;border-collapse:separate;border-spacing:0;border:1px solid #e2e8f0;border-left:3px solid #055EA7;border-radius:0 6px 6px 0;margin-bottom:20px;}
             .greeting-td{padding:14px 16px;text-align:left;vertical-align:top;}
             .greeting-text-name{font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;}
@@ -1984,70 +1985,9 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
             .grand-total-row td{background-color:#eff6ff !important;border-top:2px solid #055EA7 !important;border-bottom:none !important;padding:13px 12px;font-weight:700;}
             .grand-total-label{color:#0f172a;text-transform:uppercase;letter-spacing:.5px;font-size:12.5px;}
             .grand-total-amount{text-align:right;color:#055EA7;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .bottom-strip{padding:14px 28px;background-color:#fff;text-align:center;font-size:11px;color:#64748b;border-top:1px solid #f1f5f9;line-height:1.5;}
+            .bottom-strip{padding:14px 28px;background-color:#ffffff;text-align:center;font-size:11px;color:#64748b;border-top:1px solid #f1f5f9;line-height:1.5;}
             .bottom-credit{color:#334155;font-weight:700;}
             .bottom-credit span{color:#055EA7;}
-
-            /* Outlook Dark Mode ([data-ogsb] / [data-ogsc]) Overrides */
-            [data-ogsb] .email-wrapper, [data-ogsc] .email-wrapper { background-color: #000000 !important; }
-            [data-ogsb] .card, [data-ogsc] .card { background-color: #121212 !important; border-color: #262626 !important; }
-            [data-ogsb] .header, [data-ogsc] .header { background-color: #121212 !important; border-bottom-color: #262626 !important; }
-            [data-ogsc] .header h1 { color: #ffffff !important; }
-            [data-ogsc] .header-eyebrow { color: #60a5fa !important; }
-            [data-ogsb] .badge-date, [data-ogsc] .badge-date, .badge-date[data-ogsb], .badge-date[data-ogsc] { background-color: #1a1a1a !important; color: #f3f4f6 !important; border-color: #2e2e2e !important; }
-            [data-ogsb] .logo-img, .logo-img[data-ogsb] { border-color: #262626 !important; }
-            [data-ogsb] .greeting-box, [data-ogsc] .greeting-box, .greeting-box[data-ogsb] { background-color: #161616 !important; border-color: #262626 !important; border-left: 3px solid #055EA7 !important; }
-            [data-ogsc] .greeting-text-name { color: #ffffff !important; }
-            [data-ogsc] .greeting-text-msg { color: #d1d5db !important; }
-            [data-ogsc] .section-title { color: #ffffff !important; }
-            [data-ogsb] .table-wrap, [data-ogsc] .table-wrap { border-color: #262626 !important; }
-            [data-ogsb] table.summary-table thead tr, [data-ogsb] table.summary-table th, table.summary-table th[data-ogsb] { background-color: #044a85 !important; color: #ffffff !important; border-bottom: none !important; }
-            [data-ogsb] table.summary-table tr.row-odd td, [data-ogsc] table.summary-table tr.row-odd td, tr.row-odd td[data-ogsb] { background-color: #121212 !important; border-bottom-color: #242424 !important; }
-            [data-ogsb] table.summary-table tr.row-even td, [data-ogsc] table.summary-table tr.row-even td, tr.row-even td[data-ogsb] { background-color: #181818 !important; border-bottom-color: #242424 !important; }
-            [data-ogsc] .name-cell, [data-ogsc] .amount-cell { color: #ffffff !important; }
-            [data-ogsc] .sn-cell { color: #9ca3af !important; }
-            [data-ogsb] .subtotal-row td, [data-ogsc] .subtotal-row td, .subtotal-row td[data-ogsb] { background-color: #161b22 !important; border-top: 1px solid #2e3744 !important; border-bottom: none !important; }
-            [data-ogsc] .subtotal-label { color: #d1d5db !important; }
-            [data-ogsc] .subtotal-amount { color: #60a5fa !important; }
-            [data-ogsb] .grand-total-wrap, [data-ogsc] .grand-total-wrap { border-color: #1e3a5f !important; }
-            [data-ogsb] .grand-total-row td, [data-ogsc] .grand-total-row td, .grand-total-row td[data-ogsb] { background-color: #0a1d33 !important; border-top: 2px solid #055EA7 !important; border-bottom: none !important; }
-            [data-ogsc] .grand-total-label { color: #ffffff !important; }
-            [data-ogsc] .grand-total-amount { color: #60a5fa !important; }
-            [data-ogsb] .bottom-strip, [data-ogsc] .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top-color: #262626 !important; }
-            [data-ogsc] .bottom-credit { color: #e5e7eb !important; }
-            [data-ogsc] .bottom-credit span { color: #60a5fa !important; }
-
-            /* Standard Dark Mode Adjustments */
-            @media (prefers-color-scheme: dark) {
-                body { background-color: #000000 !important; color: #ffffff !important; }
-                .email-wrapper { background-color: #000000 !important; }
-                .card { background-color: #121212 !important; border: 1px solid #262626 !important; }
-                .header { background-color: #121212 !important; border-bottom: 1px solid #262626 !important; }
-                .header h1 { color: #ffffff !important; }
-                .header-eyebrow { color: #60a5fa !important; }
-                .badge-date { background-color: #1a1a1a !important; color: #f3f4f6 !important; border: 1px solid #2e2e2e !important; }
-                .logo-img { border: 1px solid #262626 !important; }
-                .greeting-box { background-color: #161616 !important; border: 1px solid #262626 !important; border-left: 3px solid #055EA7 !important; }
-                .greeting-text-name { color: #ffffff !important; }
-                .greeting-text-msg { color: #d1d5db !important; }
-                .section-title { color: #ffffff !important; }
-                .table-wrap { border: 1px solid #262626 !important; }
-                table.summary-table thead tr, table.summary-table th { background-color: #044a85 !important; color: #ffffff !important; border-bottom: none !important; }
-                table.summary-table tr.row-odd td { background-color: #121212 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
-                table.summary-table tr.row-even td { background-color: #181818 !important; color: #e5e7eb !important; border-bottom: 1px solid #242424 !important; }
-                .name-cell, .amount-cell { color: #ffffff !important; }
-                .sn-cell { color: #9ca3af !important; }
-                .subtotal-row td { background-color: #161b22 !important; border-top: 1px solid #2e3744 !important; border-bottom: none !important; }
-                .subtotal-label { color: #d1d5db !important; }
-                .subtotal-amount { color: #60a5fa !important; }
-                .grand-total-wrap { border: 1px solid #1e3a5f !important; }
-                .grand-total-row td { background-color: #0a1d33 !important; border-top: 2px solid #055EA7 !important; border-bottom: none !important; }
-                .grand-total-label { color: #ffffff !important; }
-                .grand-total-amount { color: #60a5fa !important; }
-                .bottom-strip { background-color: #121212 !important; color: #9ca3af !important; border-top: 1px solid #262626 !important; }
-                .bottom-credit { color: #e5e7eb !important; }
-                .bottom-credit span { color: #60a5fa !important; }
-            }
 
             /* Mobile Responsive Styles */
             @media only screen and (max-width: 600px) {
@@ -2097,20 +2037,20 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1.0">
-    <meta name="color-scheme" content="light dark">
-    <meta name="supported-color-schemes" content="light dark">
+    <meta name="color-scheme" content="light only">
+    <meta name="supported-color-schemes" content="light only">
     <title>DSL BRANDWISE DISCOUNT REPORT &mdash; {month_year}</title>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     {CSS}
 </head>
-<body style="margin: 0; padding: 0;">
+<body style="margin: 0; padding: 16px 12px; background-color: #f1f5f9; color: #334155;">
 <!--[if mso | IE]>
 <table align="center" border="0" cellpadding="0" cellspacing="0" width="760" style="width:760px;">
   <tr>
     <td style="line-height:0px;font-size:0px;mso-line-height-rule:exactly;">
 <![endif]-->
-<div class="email-wrapper" style="max-width: 760px; margin: 0 auto;">
-<div class="card">
+<div class="email-wrapper" style="max-width: 760px; margin: 0 auto; background-color: #f1f5f9;">
+<div class="card" style="background-color: #ffffff;">
     <div class="header">
         <table width="100%" cellpadding="0" cellspacing="0" border="0">
             <tr>
