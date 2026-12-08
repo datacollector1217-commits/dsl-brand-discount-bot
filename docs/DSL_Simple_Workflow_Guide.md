@@ -142,35 +142,3 @@ flowchart LR
 * **Read-Only Google Sheets:** Automation accesses `DSL SAP B1 MASTER DATA` with strict read-only permissions — it can never alter master rates or exclusions.
 * **No-Guesswork Safety Stop:** If any brand warehouse, discount rate, threshold, or sales rep code is missing, the process stops cleanly before sending any report or SAP upload sheet.
 * **Duplicate-Run Lock & Alerts:** The monthly scheduler prevents duplicate runs in the same month, and Telegram immediately notifies the team whether a run succeeded or stopped early.
-
----
-
-## Part 5 — Real Excel Output Views: Brand Discount & Audit Sheets (November 2026)
-
-### 1. Main Brand Report Tab (`RDH` Red Tab)
-*(Shows customer groupings, **red-highlighted partial `DSR` return on Row 6**, and Grand Total)*
-
-![RDH Main Brand Report View](excel_views/01_brand_report_view.png)
-
-### 2. Hidden Exclusion Audit Tab (`NON ARCH` — RDH)
-*(Isolates Excluded Customers, Excluded SPOs, Negative/Already-Discounted invoices, and Below-Target records with `REASON`)*
-
-![NON ARCH Exclusion Audit View](excel_views/02_non_arch_view.png)
-
-### 3. Hidden Full-Return Tab (`FULL GRN` — LEYPARTS)
-*(Isolates invoices 100% reversed by `DSR` Credit Notes with zero payout)*
-
-![FULL GRN Full Return View](excel_views/03_full_grn_view.png)
-
----
-
-## Part 6 — Real Excel Output Views: SAP Business One DTW Tabs (November 2026)
-
-### 4. DTW Working Verification Tab (`Sheet` — RDH)
-![SAP Working Verification Sheet](excel_views/04_sap_sheet_view.png)
-
-### 5. SAP B1 Credit Memo Header Tab (`H` / ORIN — RDH)
-![SAP ORIN Header View](excel_views/05_sap_h_orin_view.png)
-
-### 6. SAP B1 Credit Memo Lines Tab (`D` / RIN1 — RDH)
-![SAP RIN1 Lines View](excel_views/06_sap_d_rin1_view.png)
