@@ -35,6 +35,9 @@ jobs:
           DSL_PASS: ${{ secrets.DSL_PASS }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_CC: ${{ secrets.EMAIL_CC }}
+          # Legacy fallback (used only when EMAIL_TO / EMAIL_CC are unset)
           COORDINATOR_EMAIL: ${{ secrets.COORDINATOR_EMAIL }}
           SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
           FINANCE_DIRECTOR_EMAIL: ${{ secrets.FINANCE_DIRECTOR_EMAIL }}

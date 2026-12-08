@@ -71,6 +71,9 @@ DSL_USER = os.environ.get("DSL_USER")
 DSL_PASS = os.environ.get("DSL_PASS")
 
 # --- EMAIL CONFIGURATIONS ---
+EMAIL_TO = os.environ.get("EMAIL_TO")
+EMAIL_CC = os.environ.get("EMAIL_CC")
+# Legacy role-based fallbacks (used only if EMAIL_TO and EMAIL_CC are unset)
 COORDINATOR_EMAIL = os.environ.get("COORDINATOR_EMAIL")
 SALES_MANAGER_EMAIL = os.environ.get("SALES_MANAGER_EMAIL")
 FINANCE_DIRECTOR_EMAIL = os.environ.get("FINANCE_DIRECTOR_EMAIL")
@@ -2109,14 +2112,14 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
 
 
 def _split_unique_emails(*raw_values, exclude=None):
-    """Parse comma/semicolon-separated addresses while preserving order and uniqueness."""
+    """Parse comma-, semicolon-, or newline-separated addresses preserving order and uniqueness."""
     excluded = {addr.lower() for addr in (exclude or ())}
     seen = set()
     addresses = []
     for raw in raw_values:
         if not raw:
             continue
-        for addr in re.split(r"[,;]+", raw):
+        for addr in re.split(r"[,;\r\n]+", raw):
             addr = addr.strip()
             key = addr.lower()
             if addr and key not in seen and key not in excluded:
@@ -2126,22 +2129,45 @@ def _split_unique_emails(*raw_values, exclude=None):
 
 
 def _get_email_recipients():
-    """Return (to_recipients, cc_recipients) lists preserving order and uniqueness."""
-    to_recipients = _split_unique_emails(
-        SALES_MANAGER_EMAIL, FINANCE_MANAGER_EMAIL, FINANCE_DIRECTOR_EMAIL
-    )
-    cc_recipients = _split_unique_emails(
-        COORDINATOR_EMAIL, CREDIT_CONTROL_EMAIL, exclude=to_recipients
-    )
+    """Return (to_recipients, cc_recipients) lists preserving order and uniqueness.
+
+    Uses EMAIL_TO / EMAIL_CC when either is configured; otherwise falls back to the
+    legacy role-specific variables so existing setups keep working seamlessly.
+    """
+    primary_to = os.environ.get("EMAIL_TO")
+    primary_cc = os.environ.get("EMAIL_CC")
+    if (primary_to and primary_to.strip()) or (primary_cc and primary_cc.strip()):
+        to_recipients = _split_unique_emails(primary_to)
+        cc_recipients = _split_unique_emails(primary_cc, exclude=to_recipients)
+    else:
+        to_recipients = _split_unique_emails(
+            os.environ.get("SALES_MANAGER_EMAIL"),
+            os.environ.get("FINANCE_MANAGER_EMAIL"),
+            os.environ.get("FINANCE_DIRECTOR_EMAIL"),
+        )
+        cc_recipients = _split_unique_emails(
+            os.environ.get("COORDINATOR_EMAIL"),
+            os.environ.get("CREDIT_CONTROL_EMAIL"),
+            exclude=to_recipients,
+        )
     if not to_recipients and cc_recipients:
         to_recipients, cc_recipients = cc_recipients, []
     return to_recipients, cc_recipients
 
 
-def send_via_outlook(excel_paths, brand_data, month_year, rules=None):
-    _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL")
-    paths = _normalize_excel_paths(excel_paths)
+def _require_email_recipients():
+    """Ensure at least one recipient is configured via EMAIL_TO/EMAIL_CC or legacy vars."""
     to_recipients, cc_recipients = _get_email_recipients()
+    if not (to_recipients or cc_recipients):
+        raise ValueError(
+            "Missing email recipients: set EMAIL_TO (and optional EMAIL_CC) in .env or GitHub Secrets."
+        )
+    return to_recipients, cc_recipients
+
+
+def send_via_outlook(excel_paths, brand_data, month_year, rules=None):
+    to_recipients, cc_recipients = _require_email_recipients()
+    paths = _normalize_excel_paths(excel_paths)
     import win32com.client
     print(f"[{sys.argv[0]}] Connecting to Outlook Application COM interface...")
     outlook = win32com.client.Dispatch("Outlook.Application")
@@ -2167,9 +2193,9 @@ def send_via_outlook(excel_paths, brand_data, month_year, rules=None):
 
 
 def send_via_smtp(excel_paths, brand_data, month_year, rules=None):
-    _require_env_vars("COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
+    _require_env_vars("SMTP_USER", "SMTP_PASSWORD")
+    to_recipients, cc_recipients = _require_email_recipients()
     paths = _normalize_excel_paths(excel_paths)
-    to_recipients, cc_recipients = _get_email_recipients()
     all_recipients = to_recipients + cc_recipients
     print(f"[{sys.argv[0]}] Connecting to SMTP Server: {SMTP_SERVER}:{SMTP_PORT}...")
     msg = MIMEMultipart("related")
@@ -2384,16 +2410,16 @@ def main():
 
     try:
         required_vars = ["LOGIN_URL", "DSL_USER", "DSL_PASS"]
-        if not download_only:
-            required_vars.extend(["COORDINATOR_EMAIL", "SALES_MANAGER_EMAIL"])
-            if EMAIL_METHOD.lower() == "smtp":
-                required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
+        if not download_only and EMAIL_METHOD.lower() == "smtp":
+            required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
         _require_env_vars(*required_vars)
-        if not download_only and not (
-            (os.environ.get("SAP_MASTER_SHEET_ID") or "").strip()
-            or (os.environ.get("SAP_MASTER_SHEET_URL") or "").strip()
-        ):
-            raise ValueError("Missing required environment variable: SAP_MASTER_SHEET_ID (or SAP_MASTER_SHEET_URL)")
+        if not download_only:
+            _require_email_recipients()
+            if not (
+                (os.environ.get("SAP_MASTER_SHEET_ID") or "").strip()
+                or (os.environ.get("SAP_MASTER_SHEET_URL") or "").strip()
+            ):
+                raise ValueError("Missing required environment variable: SAP_MASTER_SHEET_ID (or SAP_MASTER_SHEET_URL)")
 
         # Step 1: Headless Downloader
         current_stage = "MIS Portal Download"
