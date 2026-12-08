@@ -1,190 +1,144 @@
 ![DSL Logo](../assets/dsl_logo.png)
 
-# DSL Brandwise Discount Automation — IT & QA Process Guide
+# DSL Brandwise Discount Automation — Process & Workflow Guide
 
-> End-to-end technical process, exact business formulas, SAP Business One DTW field mappings, security controls, and QA verification checklist for **DSL - Auto Parts** monthly brandwise discount automation.
+> Simple overview of how the **DSL - Auto Parts** monthly brandwise discount report runs automatically from MIS data download to Excel calculation, SAP Business One preparation, and management email delivery.
 
 ---
 
-## Part 1 — End-to-End Architecture, Trigger Controls & Delivery Flow
+## Part 1 — Automated Monthly Workflow
 
-### Flowchart 1 — Automated Monthly Pipeline
+### Flowchart 1 — End-to-End Monthly Process
 
 ```mermaid
 flowchart TD
-    A["1. Monthly Trigger (1st of Month, 7:50 AM IST · LockService & Month Guard)"] --> B["2. GitHub Actions Runner (pipeline.yml · Concurrency Lock)"]
-    B --> C["3. MIS Portal Fetch (Headless Chrome · Previous Month Sales & CN)"]
-    B --> D["4. Google Sheets API v4 (DSL SAP B1 MASTER DATA · Read-Only Scope)"]
-    C --> E["5. Excel Processing Engine (DSR Returns, Exclusions & Brand Discounts)"]
+    A["1. Monthly Schedule (1st of Month, 7:50 AM IST · Google Apps Script)"] --> B["2. Cloud Pipeline (GitHub Actions Runner · Protected Lock)"]
+    B --> C["3. MIS Portal Download (Previous Month Sales & Credit Notes)"]
+    B --> D["4. Live Google Master Data (DSL SAP B1 MASTER DATA · Read-Only)"]
+    C --> E["5. Excel Calculation Engine (Returns, Exclusions & Brand Discounts)"]
     D --> E
-    E --> F["6. SAP B1 DTW Generator (Embed Sheet, H, D · Decimal ROUND_HALF_UP)"]
-    F --> G["7. SMTP Email Dispatch (EMAIL_TO & EMAIL_CC · Arrives ~7:54 AM IST)"]
-    G --> H["8. GitHub Artifact (dsl-discount-reports) & Telegram Status Alert"]
+    E --> F["6. SAP B1 DTW Tabs (Add Sheet, H & D Upload Tabs)"]
+    F --> G["7. Management Email Delivery (EMAIL_TO & EMAIL_CC · ~7:54 AM IST)"]
+    G --> H["8. Saved Report Archive & Telegram Status Alert"]
 ```
 
-### Architecture & Control Matrix
+### Quick Stage Summary
 
-| Stage | Technical Operation & Reliability Control | Input / Output Artifact |
+| Stage | What Happens | Source / Output |
 | :--- | :--- | :--- |
-| **1. Scheduled Trigger** | Google Apps Script runs on the 1st at **7:50 AM IST** with `LockService` and `LAST_DISPATCHED_MONTH` anti-duplicate guard | `scripts/dsl_monthly_trigger.gs` → `workflow_dispatch` |
-| **2. MIS Portal Export** | Headless Chrome logs into Oracle APEX MIS via env credentials, selects previous month range, and downloads raw Excel exports | `.tmp_work/Sales_Raw_Data/` (`DSL_Sales_Raw.xlsx`, `DSL_Credit_Notes_Raw.xlsx`) |
-| **3. Live Google Master** | Service Account (`spreadsheets.readonly` scope) reads `SPO_CODES`, `BRAND_MASTER`, `BRAND_TIERS`, `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS`, and `SAP_SETTINGS` | Google Sheet configured via `SAP_MASTER_SHEET_ID` |
-| **4. Excel Engine** | Single-pass raw load + shared `DSR` return lookup + priority exclusion/threshold engine builds one workbook per active brand | `reports/<BRAND> - BRAND DISCOUNT REPORT - <MON> <YEAR>.xlsx` |
-| **5. SAP B1 DTW** | Maps `Rep -> SlpCode`, `ItemCode`, `WarehouseCode`, customer cost center, and Ex-VAT `UnitPrice` (`ROUND_HALF_UP`) | Visible tabs `Sheet`, `H` (ORIN Header), and `D` (RIN1 Lines) |
-| **6. Dispatch & Audit** | Sends forward-safe light-mode HTML summary + all Excel workbooks via TLS SMTP, uploads workflow zip, and pings Telegram | `EMAIL_TO` / `EMAIL_CC` + `dsl-discount-reports` + Telegram |
+| **1. Schedule** | Starts automatically on the 1st of every month at **7:50 AM IST** (with duplicate-run protection) | Monthly Trigger → Automated Pipeline |
+| **2. Portal Export** | Securely logs into the MIS Portal and downloads the previous month's Sales and Credit Notes reports | `DSL_Sales_Raw.xlsx` & `DSL_Credit_Notes_Raw.xlsx` |
+| **3. Live Master** | Reads live brand discount rates, thresholds, exclusions, and SAP rules from Google Sheets (read-only) | Google Sheet `DSL SAP B1 MASTER DATA` |
+| **4. Excel Process** | Matches `DSR` returns, removes excluded records, checks minimum targets, and calculates payouts | `reports/<BRAND> - BRAND DISCOUNT REPORT - <MON> <YEAR>.xlsx` |
+| **5. SAP B1 DTW** | Converts approved discounts into SAP Credit Memo format and removes 18% VAT (`/ 1.18`) | Visible tabs `Sheet`, `H` (Header), and `D` (Lines) |
+| **6. Delivery** | Emails summary table + all 8 brand workbooks by ~7:54 AM IST, saves archive, and notifies via Telegram | `EMAIL_TO` / `EMAIL_CC` + Report Archive + Telegram |
 
-### Simplified Email Distribution (`EMAIL_TO` & `EMAIL_CC`)
+### Email Distribution (`EMAIL_TO` & `EMAIL_CC`)
 
-| Field | GitHub Secret | Configured Organisational Roles (Comma- or Newline-Separated) |
+| Field | Configuration | Included Management & Operations Recipients |
 | :--- | :--- | :--- |
 | **TO** | `EMAIL_TO` | Director - Finance, Senior Manager - Credit Evaluation, Senior Sales Manager - Auto Parts Department, Director - Auto Parts Department |
 | **CC** | `EMAIL_CC` | Credit Control Assistant - Finance, Sales Coordinator - Auto Parts Department |
 
 ---
 
-## Part 2 — Step-by-Step Excel Processing Pipeline
+## Part 2 — Step-by-Step Excel Calculation Process
 
-### Flowchart 2 — Excel Transformation, Return Matching & Formatting
+### Flowchart 2 — How Each Brand Excel Report Is Prepared
 
 ```mermaid
 flowchart TD
-    CN["Raw Credit Notes (DSL_Credit_Notes_Raw.xlsx)"] --> CN1["Step 1: Filter CUS. REF. NO. starting with DSR & Sum by REFERENCE INVOICE"]
-    SL["Raw Sales (DSL_Sales_Raw.xlsx)"] --> SL1["Step 2 & 3: Normalize Headers, Split 8 Brands & Apply Exclusions"]
+    CN["Raw Credit Notes (DSL_Credit_Notes_Raw.xlsx)"] --> CN1["Step 1: Filter DSR Returns & Sum by Reference Invoice"]
+    SL["Raw Sales (DSL_Sales_Raw.xlsx)"] --> SL1["Step 2 & 3: Split 8 Brand Workbooks & Apply Approved Exclusions"]
     CN1 --> RM["Step 4: Match DSR Returns Against Invoices (Docnum)"]
     SL1 --> RM
 
     RM --> RD{"Return Check"}
-    RD -->|"diff <= 0 (Full Return)"| FG["Move to FULL GRN Sheet (Excluded)"]
-    RD -->|"diff > 0 (Partial Return)"| PR["Highlight Red & Deduct Return Value"]
-    RD -->|"No Match"| NR["Keep 100% Invoice Value"]
+    RD -->|"Full Return"| FG["Move to FULL GRN Sheet (No Discount Paid)"]
+    RD -->|"Partial Return"| PR["Highlight Red & Deduct Return Value"]
+    RD -->|"No Return"| NR["Keep 100% Invoice Value"]
 
-    PR --> TH{"Clean Total >= Min Threshold?"}
+    PR --> TH{"Customer Total >= Min Target?"}
     NR --> TH
 
-    TH -->|"Below Threshold"| NA["Move to NON ARCH Sheet (REASON Noted)"]
-    TH -->|"Qualified (>= Threshold)"| DC["Step 5: Apply Flat % (BRAND_MASTER) or Tiered % (BRAND_TIERS)"]
+    TH -->|"Below Target"| NA["Move to NON ARCH Sheet (Reason Noted)"]
+    TH -->|"Qualified"| DC["Step 5: Apply Flat % (BRAND_MASTER) or Tiered % (BRAND_TIERS)"]
     DC --> OUT["Step 6: Format Final <BRAND> Report Sheet (Red Tab)"]
 ```
 
-### Step-by-Step Walkthrough
-1. **Shared `DSR` Credit Notes Lookup (`Sheet1`):** Reads `DSL_Credit_Notes_Raw.xlsx` (`DSL Sales Return Details - Spar`), keeps rows where `CUS. REF. NO.` starts with `DSR`, sorts ascending, and sums `LINE AMT. WITH VAT.` per `REFERENCE INVOICE`.
-2. **Single-Pass Sales Load & Brand Split:** Reads `DSL_Sales_Raw.xlsx` once, normalizes column headers (`Cus.code`, `Rep`, `Lineamntwithoutvat`, `Line Vat Amnt`, `Lineamntwithvat`), and splits into 8 active workbooks: `GABRIEL`, `GOGO`, `KLN FILTERS`, `LEYPARTS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`.
-3. **Apply Live Exclusions (`NON ARCH`):** Removes rows matching `EXCLUDED_CUSTOMERS` or `EXCLUDED_SPO`, negative invoice discounts, and disallowed pre-discounted rows into the hidden `NON ARCH` sheet with explicit `REASON`.
-4. **Match & Deduct `DSR` Returns:** Compares `INVOICE AMNT WITH VAT` against `|DSR Return|`: full returns (`diff <= 0`) move to `FULL GRN`; partial returns (`diff > 0`) are deducted and highlighted in **red**.
-5. **Customer Threshold & Rate Engine:** Compares customer clean net sales against `Min Sales Threshold`, then computes either flat `BRAND_MASTER` `%` or tiered `BRAND_TIERS` brackets/netting (e.g., `LEYPARTS`).
-6. **Format Presentation Tab:** Builds the red-tabbed `<BRAND>` summary grouped by customer with Excel `SUBTOTAL` formulas, borders, and auto-fitted columns.
+### Simple 6-Step Excel Walkthrough
+1. **Shared `DSR` Return Lookup (`Sheet1`):** Reads raw credit notes once, keeps return rows starting with `DSR`, and totals return amounts per `REFERENCE INVOICE`.
+2. **Split Per Brand Workbook:** Reads raw sales once and creates 8 clean brand workbooks (`GABRIEL`, `GOGO`, `KLN FILTERS`, `LEYPARTS`, `LUK`, `LUMAX`, `MERITOR`, `RDH`).
+3. **Apply Approved Exclusions (`NON ARCH`):** Moves blocked customers (`EXCLUDED_CUSTOMERS`), excluded reps (`EXCLUDED_SPO`), negative discounts, and disallowed pre-discounted rows to hidden `NON ARCH` with clear reasons.
+4. **Deduct Sales Returns:** Moves 100% returned invoices to hidden `FULL GRN` (0 payout), and deducts partial returns while highlighting those rows in **red** for easy review.
+5. **Minimum Sales & Discount Rate:** Checks each customer's eligible net total against `Min Sales Threshold`, then applies flat `BRAND_MASTER` `%` or tiered `BRAND_TIERS` brackets (e.g., `LEYPARTS`).
+6. **Format Management Sheet:** Builds the red-tabbed `<BRAND>` summary grouped by customer with customer subtotals, overall Grand Total, and clean borders.
 
 ---
 
-## Part 3 — Business Logic, Formulas & Worked QA Examples
+## Part 3 — Business Rules & Simple Worked Examples
 
-### 3.1 Deterministic Row Exclusion Priority
+### 3.1 Exclusion Rules Applied Automatically (In Priority Order)
 
-| Priority | Condition Evaluated | `NON ARCH` `REASON` | QA Expected Behavior |
+| Order | Check Performed | Recorded Reason | How It Is Handled |
 | :--- | :--- | :--- | :--- |
-| **1** | `Cus.code` in active `EXCLUDED_CUSTOMERS` | Sheet `Reason` value | `GROSS AMNT = Invoice`, `ADD DIS = 0%`, `ADD VALUE = 0`; moved to `NON ARCH` |
-| **2** | `Rep` in active `EXCLUDED_SPO` (e.g., `A103`) | Sheet `Reason` value | `ADD DIS = 0%`, `ADD VALUE = 0`; moved to `NON ARCH` |
-| **3** | Invoice `Discount% < 0` | `Negative Discount` | Excluded immediately before customer threshold total |
-| **4** | `Discount% > 0` not in allowed gross-up / tier net list | `Already Discounted` | Excluded from clean customer total; moved to `NON ARCH` |
-| **5** | Customer Clean Total `< Min Sales Threshold` (or below Tier 1) | `Below Threshold` | All customer rows for that brand moved to `NON ARCH` |
+| **1** | Customer listed in `EXCLUDED_CUSTOMERS` | Sheet `Reason` column | Excluded with 0 discount; stored in hidden `NON ARCH` tab |
+| **2** | Sales Rep listed in `EXCLUDED_SPO` (e.g., `A103`) | Sheet `Reason` column | Excluded with 0 discount; stored in hidden `NON ARCH` tab |
+| **3** | Invoice has negative discount (`Discount% < 0`) | `Negative Discount` | Removed before customer eligibility total is calculated |
+| **4** | Invoice already carries a disallowed invoice discount | `Already Discounted` | Not counted toward minimum sales target; moved to `NON ARCH` |
+| **5** | Customer eligible sales below `Min Sales Threshold` | `Below Threshold` | No brand discount paid for that customer; moved to `NON ARCH` |
 
-### 3.2 Exact Calculation Formulas
+### 3.2 How Discounts & SAP Amounts Are Calculated
 
-| Rule / Scenario | Exact Formula | Notes |
+| Calculation Step | Simple Rule / Formula | Business Explanation |
 | :--- | :--- | :--- |
-| **Clean Customer Total** | `SUM(Lineamntwithvat)` per `Cus.code` | Excludes Priority 3 & 4 rows before threshold evaluation |
-| **Partial DSR Return** | `diff = INVOICE AMNT WITH VAT - \|DSR Return\|` (or `diff / (100 - Disc%) * 100` when grossed up) | If `diff > 0`: row font turns **red**; if `diff <= 0`: moved to `FULL GRN` |
-| **Cash-Discount Gross-Up** | `GROSS AMNT = Invoice_With_VAT / (100 - Inv_Disc%) * 100` | Runs only when invoice `Discount%` is in allowed gross-up / tier net list |
-| **Flat Brand Rate** | `ADD DIS = BRAND_MASTER[Discount %]`; `ADD VALUE = GROSS AMNT * ADD DIS` | Global cash discount gross-up is `NONE` (`SETTINGS`) |
-| **Tiered Brand (`LEYPARTS`)** | Highest tier with `Clean Total >= Min Net Sales`; if net existing: `ADD DIS = Target% - Inv_Disc%` | `LEYPARTS`: `>= 25,000 -> 10%`, `>= 200,000 -> 15%` (net of `5%` / `10%`) |
-| **SAP Ex-VAT `UnitPrice`** | `ROUND_HALF_UP(ADD VALUE / 1.18, 2)` | `VAT_DIVISOR = 1.18` from live `SAP_SETTINGS` |
+| **Customer Eligible Total** | Sum of valid `INVOICE AMNT WITH VAT` per customer | Already-discounted and negative-discount invoices are excluded first |
+| **Partial Return Deduction** | `Remaining = Invoice With VAT - \|DSR Return\|` | If `Remaining > 0`: kept in **red**; if `<= 0`: moved to `FULL GRN` |
+| **Allowed Invoice Gross-Up** | `GROSS AMNT = Invoice With VAT / (100 - Disc%) * 100` | Restores gross base only when netting is allowed (e.g., `LEYPARTS` 5% / 10%) |
+| **Flat Brand Discount** | `Discount Value = GROSS AMNT * Brand Discount %` | Rate read directly from live `BRAND_MASTER` tab |
+| **Tiered Brand (`LEYPARTS`)** | Pick highest achieved tier & subtract existing `Disc%` | `>= 25,000 -> 10%`, `>= 200,000 -> 15%` (net of existing 5% or 10% invoice discount) |
+| **SAP Ex-VAT Unit Price** | `UnitPrice = Discount Value / 1.18` (rounded to 2 decimals) | Removes 18% VAT cleanly for SAP Credit Note upload |
 
-### 3.3 Worked QA Verification Examples
+### 3.3 Two Simple Worked Examples
 
-* **QA Case A — Flat Brand + Partial DSR Return (e.g., `GABRIEL` 5%):**
-  * Input: Customer `DSCA12345`, `Docnum 100501`, `INVOICE AMNT WITH VAT = 100,000.00`, `Discount% = 0%`, Clean Total `120,000.00 >= 25,000` (Qualified).
-  * Matched `DSR` Return: `20,000.00` → Partial Return `diff = 100,000.00 - 20,000.00 = 80,000.00` (`GROSS AMNT`, highlighted red).
-  * Payout: `ADD DIS = 5%`, `ADD VALUE = 80,000.00 * 5% = 4,000.00`.
-  * SAP DTW: `CostingCode4 = DSA12345`, `UnitPrice = ROUND_HALF_UP(4,000.00 / 1.18, 2) = 3,389.83`.
-* **QA Case B — Tiered `LEYPARTS` + 5% Existing Invoice Discount:**
-  * Input: Customer `DSCA14010`, `Docnum 200882`, `INVOICE AMNT WITH VAT = 285,000.00`, `Discount% = 5%`, Clean Total `285,000.00 >= 200,000` (Tier 2: Target `15%`, net `5%`/`10%`).
-  * Gross-Up: `GROSS AMNT = 285,000.00 / (100 - 5) * 100 = 300,000.00`.
-  * Effective Net Rate & Value: `ADD DIS = 15% - 5% = 10%`, `ADD VALUE = 300,000.00 * 10% = 30,000.00`.
-  * SAP DTW: `CostingCode4 = DSA14010`, `UnitPrice = ROUND_HALF_UP(30,000.00 / 1.18, 2) = 25,423.73`.
+* **Example 1 — Standard 5% Brand with Partial Return (e.g., `GABRIEL`):**
+  * Customer `DSCA12345` has an invoice of **100,000.00** (`0%` invoice discount) and customer total `120,000.00` (meets `25,000` minimum).
+  * Matched `DSR` return = **20,000.00** → Net eligible base = `100,000.00 - 20,000.00` = **80,000.00** (row highlighted **red**).
+  * 5% Brand Discount = `80,000.00 × 5%` = **4,000.00** → SAP Cost Center = **DSA12345** → SAP Credit Note Unit Price (`÷ 1.18`) = **3,389.83**.
+* **Example 2 — Tiered `LEYPARTS` + 5% Existing Invoice Discount:**
+  * Customer `DSCA14010` has an invoice of **285,000.00** (`5%` invoice discount), total `285,000.00 >= 200,000` → qualifies for **Tier 2 (15% target)**.
+  * Restored gross base = `285,000.00 / (100 - 5) × 100` = **300,000.00**.
+  * Net brand rate (`15% - 5% = 10%`) → Discount Value = `300,000.00 × 10%` = **30,000.00** → SAP Cost Center = **DSA14010** → SAP Unit Price (`÷ 1.18`) = **25,423.73**.
 
 ---
 
-## Part 4 — SAP Business One DTW Field Mapping & Workbook Structure
+## Part 4 — SAP Business One Output, Workbook Tabs & Security Controls
 
-### Flowchart 3 — SAP B1 DTW Conversion (`Sheet`, `H`, `D`)
+### Flowchart 3 — Generating SAP B1 DTW Upload Tabs (`Sheet`, `H`, `D`)
 
 ```mermaid
 flowchart LR
-    B["<BRAND> Net Discount Rows"] --> L["Live Google Master Lookup (SPO_CODES, BRAND_MASTER, SAP_SETTINGS)"]
-    L --> T1["Cost Center: DSCA/DSCE/DSCT -> DS+suffix"]
-    L --> T2["Remove 18% VAT: ROUND_HALF_UP(ADD VALUE / 1.18, 2)"]
-    T1 --> O["3 Visible DTW Tabs: Sheet (Check), H (ORIN Header), D (RIN1 Lines)"]
+    B["<BRAND> Discount Lines"] --> L["Live Google Master (SPO_CODES, BRAND_MASTER, SAP_SETTINGS)"]
+    L --> T1["Cost Center: DSCAxxxxx -> DSAxxxxx"]
+    L --> T2["Remove 18% VAT: Discount Value / 1.18"]
+    T1 --> O["3 Visible Tabs: Sheet (Check), H (ORIN Header), D (RIN1 Lines)"]
     T2 --> O
 ```
 
-### SAP B1 DTW Schema (`H` = `ORIN` Header & `D` = `RIN1` Lines)
+### What Is Inside Each Final Excel Workbook
 
-| Tab | Column / Field | Mapped Value / Source |
+| Worksheet Tab | Visibility | Purpose for Management, Finance & SAP Upload |
 | :--- | :--- | :--- |
-| **`H` (ORIN)** | `DocNum` | Sequential integer (`1..N`) matching `D.ParentKey` |
-| **`H` (ORIN)** | `DocType` / `Series` | `dDocument_Items` / `113` (from `SAP_SETTINGS`) |
-| **`H` (ORIN)** | `DocDate` / `DocDueDate` / `TaxDate` | Last calendar day of the report month |
-| **`H` (ORIN)** | `CardCode` / `U_DSL_ORDR_01` / `U_DSL_ORIN_01` | `Cus.code` / `Cus.code` / Source `Docnum` |
-| **`H` (ORIN)** | `NumAtCard` | `"<Docnum> <Rate%> <MON> <YEAR>"` (e.g., `100501 5% NOV 2026`) |
-| **`H` (ORIN)** | `Comments` / `JournalMemo` / `SalesPersonCode` | `CREDIT NOTE - ADDITIONAL DISCOUNTS` / `SPO_CODES.SlpCode` |
-| **`D` (RIN1)** | `ParentKey` / `LineNum` | Header `DocNum` / `0` |
-| **`D` (RIN1)** | `ItemCode` / `Quantity` / `DiscountPercent` | `BRAND_MASTER` ItemCode / `1` / `0` |
-| **`D` (RIN1)** | `WarehouseCode` / `TaxCode` / `UnitPrice` | Per-brand `S03`/`S04` / `VAT18` / `ROUND_HALF_UP(ADD VALUE / 1.18, 2)` |
-| **`D` (RIN1)** | `COGSCostingCode` / `2` / `3` / `4` / `5` | Brand Code / `Rep` / `D03` / `DSCA.. -> DS+suffix` / `WarehouseCode` |
+| **`<BRAND>`** (Red Tab) | **Visible** | Main customer & invoice discount breakdown with customer subtotals and Grand Total |
+| **`Sheet`** | **Visible** | Verification table showing mapped Sales Employee, Item Code, Cost Centers & Ex-VAT values |
+| **`H`** | **Visible** | SAP Business One DTW **Credit Memo Header (ORIN)** — Series `113`, posting date & invoice ref |
+| **`D`** | **Visible** | SAP Business One DTW **Credit Memo Lines (RIN1)** — Item, Warehouse (`S03`/`S04`), `VAT18` & Cost Centers |
+| `DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE` | Hidden | Original raw sales slice, working copy, matched `DSR` returns & customer total lookup (audit trail) |
+| `NON ARCH` / `FULL GRN` | Hidden | Excluded customers, excluded reps & below-target rows with reasons (`NON ARCH`) + full returns (`FULL GRN`) |
 
-### Final Excel Workbook Tabs Cheat Sheet
+### Security, Governance & Safety Controls
 
-| Tab Name | Visibility | Purpose |
-| :--- | :--- | :--- |
-| **`<BRAND>`** (Red Tab) | **Visible** | Customer-wise & invoice-wise discount summary with `SUBTOTAL` formulas |
-| **`Sheet`** | **Visible** | Intermediate DTW audit table showing `SlpCode`, `ItemCode`, Cost Centers & Ex-VAT values |
-| **`H`** / **`D`** | **Visible** | Ready-to-import SAP B1 DTW **ORIN** Header (`H`) and **RIN1** Lines (`D`) |
-| `DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE` | Hidden | Raw sales slice, normalized working copy, matched `DSR` CN rows, and customer pivot |
-| `NON ARCH` / `FULL GRN` | Hidden | Excluded records with explicit `REASON` (`NON ARCH`) and 100% returned invoices (`FULL GRN`) |
-
----
-
-## Part 5 — Security Controls, Fail-Fast Guardrails & IT QA Checklist
-
-### 5.1 Security & Secrets (11 GitHub Repository Secrets — Zero Hardcoded Values)
-* **MIS Portal:** `LOGIN_URL`, `DSL_USER`, `DSL_PASS`
-* **Google Sheets API (`spreadsheets.readonly`):** `SAP_MASTER_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON`
-* **Email Delivery (TLS SMTP):** `EMAIL_TO`, `EMAIL_CC`, `SMTP_USER`, `SMTP_PASSWORD`
-* **Alerting:** `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-
-> [!IMPORTANT]
-> **Fail-Fast Validation Guardrail:** The pipeline aborts immediately with `ValueError` before sending any email if any required secret/`SAP_MASTER_SHEET_ID` is unset, if forbidden global fallback keys (`WAREHOUSE_CODE`, `COSTING_CODE_5`, `DEFAULT_DISCOUNT_PCT`, `MIN_SALES_THRESHOLD`) appear in `SAP_SETTINGS`, if any active brand is missing `Warehouse Code`/`Discount %`/`Min Sales Threshold`, or if any `Rep` is unmapped in `SPO_CODES`. On failure, a Telegram alert is sent automatically.
-
-### 5.2 Safe Non-Destructive IT QA Verification Commands
-
-```bash
-# 1. Verify Google Sheets API connection, active tabs, and strict no-fallback guardrails:
-python src/convert_to_sap_dtw.py --test-sheets
-
-# 2. Test MIS Portal Chrome login & download without processing or sending emails:
-python src/fully_automated_bot.py --download-only --month 11 --year 2026
-
-# 3. Verify Telegram bot notification connectivity:
-python src/fully_automated_bot.py --test-telegram
-```
-
-### 5.3 IT QA Verification Sign-Off Checklist
-
-| # | QA Control Area | Verification Criteria | Status |
-| :--- | :--- | :--- | :--- |
-| **1** | Secrets & Least Privilege | All 11 GitHub Secrets configured; zero hardcoded IDs/emails/URLs in repo; Service Account uses read-only scope | [ ] Pass / [ ] Issue |
-| **2** | Fail-Fast Config Check | `python src/convert_to_sap_dtw.py --test-sheets` succeeds and prints expected active SPO codes, brands, exclusions & settings | [ ] Pass / [ ] Issue |
-| **3** | Return & Exclusion Math | Spot-check 1 `FULL GRN`, 1 red partial return row, and 1 `NON ARCH` row against MIS raw files | [ ] Pass / [ ] Issue |
-| **4** | Flat vs Tiered Rates | Verify flat brand payout and tiered `LEYPARTS` brackets match Part 3 worked examples to 2 decimals | [ ] Pass / [ ] Issue |
-| **5** | SAP B1 DTW Schema | Verify `H` (`ORIN`) & `D` (`RIN1`) tabs: `UnitPrice = ADD VALUE / 1.18`, `Series=113`, and `COGSCostingCode4` | [ ] Pass / [ ] Issue |
-| **6** | Email & Forward Check | Verify `EMAIL_TO` / `EMAIL_CC` recipients receive light-mode table layout that preserves alignment when forwarded | [ ] Pass / [ ] Issue |
+* **Encrypted Credentials Only:** All 11 passwords, portal URLs, Sheet IDs, and email lists are stored in encrypted GitHub Secrets (zero hardcoded values in code or documents).
+* **Read-Only Google Sheets:** Automation accesses `DSL SAP B1 MASTER DATA` with strict read-only permissions — it can never alter master rates or exclusions.
+* **No-Guesswork Safety Stop:** If any brand warehouse, discount rate, threshold, or sales rep code is missing, the process stops cleanly before sending any report or SAP upload sheet.
+* **Duplicate-Run Lock & Alerts:** The monthly scheduler prevents duplicate runs in the same month, and Telegram immediately notifies the team whether a run succeeded or stopped early.
