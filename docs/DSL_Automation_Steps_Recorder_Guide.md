@@ -18,7 +18,7 @@ This document presents a step-by-step walkthrough of the **DSL Brand Discount Re
 ```mermaid
 flowchart TD
     Start([Start Pipeline]) --> P1["Phase 1: Raw Data Acquisition<br/>(Downloads DSL Sales & CN into .tmp_work via Selenium)"]
-    P1 --> P2["Phase 2: Credit Note Filtering<br/>(Filters DSR & ESR returns, builds shared Sheet1 lookup)"]
+    P1 --> P2["Phase 2: Credit Note Filtering<br/>(Filters DSR returns, builds shared Sheet1 lookup)"]
     P2 --> P3["Phase 3: Single-Pass Raw Load & Live Master Validation<br/>(Reads Google Sheets, enforces strict no-fallback guardrails)"]
     P3 --> P4["Phase 4: Per-Brand Sales, Exclusions & Return Deductions<br/>(Builds lightweight workbooks for each active BRAND_MASTER group)"]
     P4 --> P5["Phase 5: SAP B1 DTW Export<br/>(Embeds visible Sheet, 218-col H & 171-col D with per-brand Warehouse S03/S04)"]
@@ -97,9 +97,9 @@ driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
 
 ---
 
-### Step 5: Filtering Credit Notes (`DSR` / `ESR`) Once for All Brands
+### Step 5: Filtering Credit Notes (`DSR`) Once for All Brands
 *   **User Action**: None (Automated).
-*   **System Action**: Reads `DSL_Credit_Notes_Raw.xlsx` (`DSL Sales Return Details - Spar`), retains rows where `CUS. REF. NO.` starts with **`"DSR"`** or **`"ESR"`**, resizes table `dsl_sales_return_details_spar`, and builds a shared pivot summary (`Sheet1`) mapping each `REFERENCE INVOICE` to its summed return value.
+*   **System Action**: Reads `DSL_Credit_Notes_Raw.xlsx` (`DSL Sales Return Details - Spar`), retains rows where `CUS. REF. NO.` starts with **`"DSR"`**, resizes table `dsl_sales_return_details_spar`, and builds a shared pivot summary (`Sheet1`) mapping each `REFERENCE INVOICE` to its summed return value.
 
 ---
 
@@ -161,8 +161,6 @@ elif clean_total_sale < brand_min_threshold:
     *   **Full / Over-Returns (`GROSS AMNT - CN_Value <= 0`)**: Removes row from brand sheet and appends it to hidden `FULL GRN` with remaining return credit recorded.
 
 **Screenshots (Illustrative Output Layout)**:
-*(Screenshot reference: `bi_tvs_screenshot.png` — `Brand detail sheet highlighting matched partial return rows in red`)*
-
 *(Screenshot reference: `full_grn_screenshot.png` — `FULL GRN sheet isolating fully returned invoices`)*
 
 ---
@@ -208,7 +206,7 @@ elif clean_total_sale < brand_min_threshold:
 | Pipeline Phase | Duration | Breakdown |
 | :--- | ---: | :--- |
 | **MIS Portal Download** | **1m 48s (108s)** | Chrome/login/nav `22s` + Sales (`DSL_Sales_Raw.xlsx`) `73s` (`30s` refresh + `43s` export) + Credit Notes (`DSL_Credit_Notes_Raw.xlsx`) `13s` (`4s` refresh + `9s` export) |
-| **Google Sheets & Credit Notes Processing** | **21s** | Live Google Sheets rules `1s` + `DSR`/`ESR` filtering & `Sheet1` pivot `20s` |
+| **Google Sheets & Credit Notes Processing** | **21s** | Live Google Sheets rules `1s` + `DSR` filtering & `Sheet1` pivot `20s` |
 | **8 Brand Reports & SAP B1 DTW Embedding** | **56s** | Single-pass raw load + per-brand processing, returns & `Sheet`/`H`/`D` tabs |
 | **Cleanup & Email Dispatch** | **15s** | `.tmp_work/` cleanup + HTML summary aggregation + SMTP send (`8` attachments) |
 | **Total Script Runtime** | **3m 20s (200s)** | **~3m 50s total GitHub Actions job** (including runner setup, `pip install` & artifact upload) |

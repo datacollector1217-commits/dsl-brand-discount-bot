@@ -1,7 +1,7 @@
-"""Standalone converter / helper for Ekway Brandwise Discount Report & SAP B1 DTW sheets.
+"""Standalone converter / helper for DSL Brandwise Discount Report & SAP B1 DTW sheets.
 
-Reads the ``BI TVS``, ``3BS``, and ``WABCO`` detail sheets from an
-``EKWAY - BRANDWISE DISCOUNT REPORT - <MONTH> <YEAR>.xlsx`` workbook, fetches
+Reads brand detail sheets (e.g. ``GABRIEL``, ``LEYPARTS``, ``MERITOR``) from a
+``<BRAND> - BRAND DISCOUNT REPORT - <MONTH> <YEAR>.xlsx`` workbook, fetches
 ``SPO_CODES`` and ``BRAND_MASTER`` (including optional per-brand ``Discount %``) live
 via the Google Sheets API v4, applies fixed SAP B1 DTW defaults, and writes SAP upload
 sheets (``Sheet``, ``H``, ``D``) right after ``ADD DIS`` inside the same report Excel
@@ -67,7 +67,6 @@ FORBIDDEN_FALLBACK_KEYS: tuple[str, ...] = (
 
 NON_DETAIL_SHEETS: frozenset[str] = frozenset({
     "DSL Sales Details - Spares",
-    "Ekway Sales Details",
     "COPY",
     "CN",
     "NON ARCH",
@@ -1208,7 +1207,7 @@ def fetch_brand_discount_rates(
     sheet_id: str | None = None,
     reauth: bool = False,
 ) -> tuple[dict[str, float], str]:
-    """Fetch per-brand Discount % ratios (e.g. {'BI TVS': 0.10}) live from Google Sheets."""
+    """Fetch per-brand Discount % ratios (e.g. {'GABRIEL': 0.10}) live from Google Sheets."""
     rules = fetch_report_rules(sheet_id=sheet_id, reauth=reauth)
     return rules["brand_rates"], rules["source_desc"]
 
@@ -1248,7 +1247,7 @@ def format_discount_percent(add_dis: Decimal) -> str:
 
 
 def resolve_brand_master(raw_brand: str, master_config: MasterConfig) -> tuple[str, str]:
-    """Map report brand label (e.g. 'DANA', 'BI TVS') to (ItemCode, CostingCode) from live master."""
+    """Map report brand label (e.g. 'GABRIEL', 'LEYPARTS') to (ItemCode, CostingCode) from live master."""
     normalized = raw_brand.strip().upper()
     if normalized not in master_config.brand_lookup:
         raise ValueError(
@@ -1262,8 +1261,6 @@ def to_cost_center_customer(cus_code: str) -> str:
     cleaned = cus_code.strip().upper()
     if cleaned.startswith(("DSCA", "DSCE", "DSCT")):
         return "DS" + cleaned[3:]
-    if cleaned.startswith("ELCA"):
-        return "ELA" + cleaned[4:]
     return cleaned
 
 
@@ -1280,7 +1277,6 @@ def detect_report_file(explicit_path: str | None) -> Path:
         for pattern in (
             "* - BRAND DISCOUNT REPORT - *.xlsx",
             "DSL - BRANDWISE DISCOUNT REPORT - *.xlsx",
-            "EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx",
         ):
             for p in folder.glob(pattern):
                 if p.name.startswith("~$"):
@@ -1342,10 +1338,7 @@ def extract_report_month(wb: openpyxl.Workbook, workbook_path: Path) -> str:
 def extract_report_rep_codes(wb: openpyxl.Workbook) -> dict[str, int]:
     """Read Rep -> SPO Code hints from raw sales details tab for diagnostics or optional fallback."""
     hints: dict[str, int] = {}
-    raw_sheet_name = next(
-        (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb.sheetnames),
-        None,
-    )
+    raw_sheet_name = "DSL Sales Details - Spares" if "DSL Sales Details - Spares" in wb.sheetnames else None
     if not raw_sheet_name:
         return hints
 
@@ -1444,7 +1437,7 @@ def parse_brand_sheet(
     cash_discount_rates: tuple[float, ...] = (),
     brand_allowed_inv_discs: dict[str, tuple[float, ...]] | None = None,
 ) -> list[DiscountSourceRow]:
-    """Parse one brand detail sheet (e.g. 'GABRIEL', '3BS', 'LEYPARTS') into DiscountSourceRows."""
+    """Parse one brand detail sheet (e.g. 'GABRIEL', 'LEYPARTS', 'MERITOR') into DiscountSourceRows."""
     rows_f = list(ws_formulas.iter_rows(values_only=True))
     rows_v = list(ws_values.iter_rows(values_only=True)) if ws_values else rows_f
     if len(rows_f) < 4 or not rows_f[2]:
@@ -1601,7 +1594,7 @@ def build_dtw_records(
     for seq_num, src in enumerate(sorted_rows, start=1):
         if src.rep not in effective_rep_map:
             hint_msg = (
-                f" (report Ekway Sales Details has SPO Code={rep_hints[src.rep]})"
+                f" (report DSL Sales Details - Spares has SPO Code={rep_hints[src.rep]})"
                 if rep_hints and src.rep in rep_hints
                 else ""
             )
@@ -2199,7 +2192,7 @@ def _print_summary(summary: dict[str, Any]) -> None:
     if summary.get("supplemented_reps"):
         print("-" * 68)
         pairs = ", ".join(f"{k}={v}" for k, v in sorted(summary["supplemented_reps"].items()))
-        print(f"NOTE: Rep(s) fell back to Ekway Sales Details: {pairs}")
+        print(f"NOTE: Rep(s) fell back to DSL Sales Details - Spares: {pairs}")
         print(f"      Add them to SPO_CODES in {summary['master_source']}.")
 
     if summary["multi_brand_docs"]:
@@ -2220,12 +2213,12 @@ def _print_summary(summary: dict[str, Any]) -> None:
 def main() -> int:
     _load_env_file()
     parser = argparse.ArgumentParser(
-        description="Append SAP B1 DTW (Sheet, H, D) to Ekway Brandwise Discount Report (.xlsx) "
+        description="Append SAP B1 DTW (Sheet, H, D) to DSL Brandwise Discount Report (.xlsx) "
         "using live Google Sheets API master tables."
     )
     parser.add_argument(
         "--input", "-i",
-        help="Path to EKWAY - BRANDWISE DISCOUNT REPORT - *.xlsx (auto-detects latest if omitted)",
+        help="Path to <BRAND> - BRAND DISCOUNT REPORT - *.xlsx (auto-detects latest if omitted)",
     )
     parser.add_argument(
         "--sheet-id", "-s",
@@ -2253,7 +2246,7 @@ def main() -> int:
     parser.add_argument(
         "--allow-report-rep-fallback",
         action="store_true",
-        help="Fallback to Ekway Sales Details SPO Code if a Rep is missing from SPO_CODES",
+        help="Fallback to DSL Sales Details - Spares SPO Code if a Rep is missing from SPO_CODES",
     )
     parser.add_argument(
         "--date", "-d",

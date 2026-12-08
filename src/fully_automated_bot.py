@@ -740,9 +740,10 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
         log(f"Loading Sales input '{input_file}'...")
         try:
             wb_probe = openpyxl.load_workbook(input_file, read_only=True)
-            raw_sheet_name = next(
-                (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb_probe.sheetnames),
-                wb_probe.sheetnames[0],
+            raw_sheet_name = (
+                "DSL Sales Details - Spares"
+                if "DSL Sales Details - Spares" in wb_probe.sheetnames
+                else wb_probe.sheetnames[0]
             )
             wb_probe.close()
             df = pd.read_excel(input_file, sheet_name=raw_sheet_name)
@@ -750,7 +751,7 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
             log(f"Error: Permission denied when reading '{input_file}'. Close the file in Excel.")
             return False
 
-    # Normalize DSL vs Ekway column headers
+    # Normalize DSL column headers
     col_renames = {
         "Cus. code": "Cus.code",
         "Rep.": "Rep",
@@ -1013,9 +1014,7 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
         brand_sheet = wb.create_sheet(brand_name)
         brand_sheet.views.sheetView[0].showGridLines = True
         
-        if brand_name == "3BS":
-            title_text = f"DANA | SVL | SVL CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
-        elif brand_name == "MERITOR":
+        if brand_name == "MERITOR":
             title_text = f"MERITOR | MERITOR CLUTCH - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
         else:
             title_text = f"{brand_name} - ADDITIONAL DISCOUNT REPORT ({month_year_str})"
@@ -1164,7 +1163,7 @@ def run_sales_processing(input_file, output_file, rules=None, brand_groups=None,
     autofit_sheet_columns(src_sheet)
     
     log("Hiding temporary processing worksheets...")
-    sheets_to_hide = [raw_sheet_name, "Ekway Sales Details", "COPY", "CN", "NON ARCH"] + [f"{p} SALE" for p, _ in active_groups]
+    sheets_to_hide = [raw_sheet_name, "COPY", "CN", "NON ARCH"] + [f"{p} SALE" for p, _ in active_groups]
     for sheet_name in sheets_to_hide:
         if sheet_name in wb.sheetnames:
             wb[sheet_name].sheet_state = "hidden"
@@ -1200,9 +1199,9 @@ def run_credit_notes_processing(input_file, output_file):
         log("Error: Key columns missing in Credit Notes Details.")
         return False
 
-    log("Filtering and sorting DSR / ESR rows...")
-    df_esr = df[df[col_cus_ref].astype(str).str.strip().str.upper().str.startswith(("DSR", "ESR"))].copy()
-    df_esr_sorted = df_esr.sort_values(by=col_cus_ref, ascending=True, kind="mergesort")
+    log("Filtering and sorting DSR rows...")
+    df_dsr = df[df[col_cus_ref].astype(str).str.strip().str.upper().str.startswith("DSR")].copy()
+    df_dsr_sorted = df_dsr.sort_values(by=col_cus_ref, ascending=True, kind="mergesort")
     
     try:
         wb = openpyxl.load_workbook(input_file)
@@ -1223,12 +1222,12 @@ def run_credit_notes_processing(input_file, output_file):
     default_font = Font(name=ref_font_name, size=ref_font_size)
     bold_font = Font(name=ref_font_name, size=ref_font_size, bold=True)
     
-    esr_excel_rows = [idx + 2 for idx in df_esr_sorted.index]
+    dsr_excel_rows = [idx + 2 for idx in df_dsr_sorted.index]
     
     ws_rows = list(ws.iter_rows())
     saved_rows_data = []
     max_cols = ws.max_column
-    for r in esr_excel_rows:
+    for r in dsr_excel_rows:
         row_data = []
         src_row_cells = ws_rows[r - 1]
         for c in range(1, max_cols + 1):
@@ -1265,7 +1264,7 @@ def run_credit_notes_processing(input_file, output_file):
     sheet1 = wb.create_sheet("Sheet1")
     sheet1.views.sheetView[0].showGridLines = True
     
-    df_pivot = df_esr_sorted.dropna(subset=[col_ref_inv])
+    df_pivot = df_dsr_sorted.dropna(subset=[col_ref_inv])
     df_pivot = df_pivot.groupby(col_ref_inv, as_index=False)[col_line_amt].sum().sort_values(by=col_ref_inv, ascending=True)
     
     sheet1.append([])
@@ -1669,7 +1668,7 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
         ws_main.views.sheetView[0].selection = [Selection(activeCell="A1", sqref="A1")]
         target_idx = wb.sheetnames.index(ws_main.title)
         sheets_to_hide = (
-            ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
+            ["DSL Sales Details - Spares", "COPY", "CN", "NON ARCH", "FULL GRN"]
             + [f"{p} SALE" for p in brand_sheets]
         )
     else:
@@ -1734,7 +1733,7 @@ def run_returns_processing(credit_note_file, sales_file, rules=None, brand_group
         autofit_sheet_columns(ws_main, start_row=3)
         ws_main.sheet_state = "visible"
         sheets_to_hide = (
-            ["DSL Sales Details - Spares", "Ekway Sales Details", "COPY", "CN", "NON ARCH", "FULL GRN"]
+            ["DSL Sales Details - Spares", "COPY", "CN", "NON ARCH", "FULL GRN"]
             + [f"{p} SALE" for p in brand_sheets]
             + list(brand_sheets)
         )
@@ -1789,8 +1788,6 @@ def run_workspace_cleanup():
     for filename in [
         "DSL Sales Details.xlsx",
         "DSL Credit Notes Details.xlsx",
-        "Ekway Sales Details.xlsx",
-        "Ekway Credit Notes Details.xlsx",
     ]:
         filepath = os.path.join(BASE_DIR, filename)
         if os.path.exists(filepath):
@@ -2460,9 +2457,10 @@ def main():
         current_stage = "Raw Sales Load"
         log(f"Loading raw sales data once from '{target_sales_path}'...")
         wb_probe = openpyxl.load_workbook(target_sales_path, read_only=True)
-        raw_sheet_name = next(
-            (s for s in ("DSL Sales Details - Spares", "Ekway Sales Details") if s in wb_probe.sheetnames),
-            wb_probe.sheetnames[0],
+        raw_sheet_name = (
+            "DSL Sales Details - Spares"
+            if "DSL Sales Details - Spares" in wb_probe.sheetnames
+            else wb_probe.sheetnames[0]
         )
         wb_probe.close()
         preloaded_sales_df = pd.read_excel(target_sales_path, sheet_name=raw_sheet_name)

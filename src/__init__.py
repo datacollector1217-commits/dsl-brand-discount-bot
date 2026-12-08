@@ -1,1 +1,1 @@
-"""Ekway Brandwise Discount Report automation package."""
+"""DSL Brandwise Discount Report automation package."""

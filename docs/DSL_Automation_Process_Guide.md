@@ -6,7 +6,7 @@ This comprehensive guide documents the end-to-end automation pipeline for the **
 
 ## 📌 Executive Summary & Business Flow
 
-The monthly discount calculation process fetches raw **DSL - Auto Parts** sales and credit notes data from the DSL MIS Portal, filters and processes each configured brand group into its own lightweight workbook, enforces live Google Sheets master rules and exclusions, deducts customer sales returns (`DSR` / `ESR` Credit Notes), formats presentation-ready `ADD DIS` sheets, and embeds **SAP Business One DTW** (`Sheet`, `H`, `D`) upload sheets.
+The monthly discount calculation process fetches raw **DSL - Auto Parts** sales and credit notes data from the DSL MIS Portal, filters and processes each configured brand group into its own lightweight workbook, enforces live Google Sheets master rules and exclusions, deducts customer sales returns (`DSR` Credit Notes), formats presentation-ready `ADD DIS` sheets, and embeds **SAP Business One DTW** (`Sheet`, `H`, `D`) upload sheets.
 
 Previously, this process was performed manually across multiple brands, requiring 30–60+ minutes of filtering, pivot lookups, return matching, and DTW formatting. Now, it runs end-to-end via a single execution with strict validation guardrails and zero silent fallbacks.
 
@@ -19,7 +19,7 @@ graph TD
     C -->|Login & Select DSL - Auto Parts| D{DSL MIS Portal}
     D -->|Download Sales & CN| E[Temp Raw Files in .tmp_work]
     E --> F[Credit Notes Processor Level 2.1]
-    F -->|Filter DSR & ESR, Sum by Ref Inv| G[Shared Return Lookup Table]
+    F -->|Filter DSR, Sum by Ref Inv| G[Shared Return Lookup Table]
     E --> H[Preload DSL Sales Once in Memory]
     H -->|Live Google Sheets Master Data| I[Per-Brand Sales Processor Level 1]
     I & G --> J[Per-Brand Returns Engine Level 2.2]
@@ -93,7 +93,6 @@ C:\Users\USER\Desktop\BRAND DISCOUNT BOT - DSL\
 ├── Sales_Raw_Data/               # Optional saved raw files (--download-only)
 ├── archive/
 │   └── sap_b1_master_data.xlsx   # Offline DSL master data backup
-├── Study Material/               # Detailed process documentation & reference files
 └── GitHub/                       # Production repository copy
     ├── requirements.txt
     ├── .gitignore
@@ -105,7 +104,6 @@ C:\Users\USER\Desktop\BRAND DISCOUNT BOT - DSL\
     ├── assets/
     │   └── dsl_logo.png
     ├── docs/
-    ├── Study Material/
     └── .github/workflows/pipeline.yml
 ```
 
@@ -125,7 +123,7 @@ When `run_all.bat` is executed, [src/fully_automated_bot.py](../src/fully_automa
 
 ### Stage 2: Credit Notes Filtering (Level 2 Part 1 — Shared Across All Brands)
 1. Loads `DSL_Credit_Notes_Raw.xlsx` (sheet `DSL Sales Return Details - Spar`).
-2. Filters for return references where `CUS. REF. NO.` starts with **`"DSR"`** (DSL Sales Return) or **`"ESR"`** (case-insensitive).
+2. Filters for return references where `CUS. REF. NO.` starts with **`"DSR"`** (DSL Sales Return, case-insensitive).
 3. Sorts the retained return rows ascending, updates the native Excel Table object `dsl_sales_return_details_spar`, groups returns by `REFERENCE INVOICE`, and builds the shared lookup sheet (`Sheet1`) mapping each invoice number to its summed `LINE AMT. WITH VAT.`.
 
 ### Stage 3: Single-Pass Raw Load & Per-Brand Sales Processing (Level 1)
@@ -245,7 +243,7 @@ Each finalized per-brand workbook (`reports\<Brand Name> - BRAND DISCOUNT REPORT
 | └─ Credit Notes (`DSL_Credit_Notes_Raw.xlsx`) | 13s | Query refresh `4s` + XLSX export/download `9s` |
 | **Processing, SAP DTW & Email (Total)** | **1m 32s (92s)** | **~46% of script runtime** |
 | ├─ Google Sheets live master load | 1s | `SPO_CODES`, `BRAND_MASTER`, `BRAND_TIERS`, exclusions, settings |
-| ├─ Credit Notes (`DSR`/`ESR`) processing | 20s | Filter, sort, table resize & shared `Sheet1` pivot |
+| ├─ Credit Notes (`DSR`) processing | 20s | Filter, sort, table resize & shared `Sheet1` pivot |
 | ├─ Raw sales load + 8 brands + SAP DTW | 56s | Single-pass load + 8 workbooks (`<BRAND>`, `Sheet`, `H`, `D`) |
 | └─ Email aggregation & SMTP send | 15s | Combined HTML summary + 8 workbook attachments |
 | **Total Script Runtime** | **3m 20s (200s)** | **~3m 50s total GitHub Actions job** (incl. runner setup & artifact upload) |
