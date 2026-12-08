@@ -1930,7 +1930,7 @@ def _get_logo_width(logo_path, target_height=72, default_width=72):
 
 
 def compose_html_body(brand_data, month_year, excel_paths, rules=None):
-    """Generate crisp light-mode, mobile-friendly HTML email with DSL logo and DSL blue (#055EA7) theme."""
+    """Generate table-based, inline-styled HTML email that preserves alignment on Forward/Reply."""
     rules       = rules or _load_google_report_rules()
     paths       = _normalize_excel_paths(excel_paths)
     grand_total = sum(brand_data.values())
@@ -1940,65 +1940,24 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
         f"Workbooks attached ({len(paths)} files)." if len(paths) > 1 else "Workbook attached."
     )
 
+    safe_month_year = html.escape(str(month_year))
+    safe_attachment_note = html.escape(attachment_note)
+    font_stack = "'DM Sans','Segoe UI',Arial,sans-serif"
+
     CSS = """
         <style>
             :root{color-scheme:light only;supported-color-schemes:light only;}
-            *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
-            body{font-family:'DM Sans','Segoe UI',sans-serif;background-color:#f1f5f9;padding:24px 12px;color:#334155;}
-            .email-wrapper{max-width:760px;margin:0 auto;background-color:#f1f5f9;}
-            .card{background-color:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;box-shadow:0 1px 4px rgba(0,0,0,.05);}
-            .header{background-color:#ffffff;padding:24px 28px 18px;border-bottom:1px solid #f1f5f9;}
-            .header-eyebrow{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#055EA7;margin-bottom:6px;}
-            .header h1{font-size:21px;font-weight:700;color:#0f172a;margin-bottom:10px;letter-spacing:-.3px;line-height:1.25;}
-            .badge-date{display:inline-block;padding:4px 11px;border-radius:4px;font-size:12px;font-weight:600;color:#334155;background-color:#f8fafc;border:1px solid #e2e8f0;margin-top:2px;}
-            .logo-img{display:block;max-width:100%;height:auto;border:1px solid #e2e8f0;margin:0 auto;border-radius:8px;}
-            .accent-bar{height:3px;width:100%;background-color:#055EA7;font-size:0;line-height:0;}
-            .content{padding:22px 28px;background-color:#ffffff;}
-            .greeting-box{width:100%;background-color:#f8fafc;border-collapse:separate;border-spacing:0;border:1px solid #e2e8f0;border-left:3px solid #055EA7;border-radius:0 6px 6px 0;margin-bottom:20px;}
-            .greeting-td{padding:14px 16px;text-align:left;vertical-align:top;}
-            .greeting-text-name{font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;}
-            .greeting-text-msg{font-size:13px;color:#475569;line-height:1.5;word-wrap:break-word;overflow-wrap:break-word;}
-            .section-label{margin-bottom:12px;}
-            .section-label-spaced{margin-top:20px;margin-bottom:12px;}
-            .section-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#055EA7;vertical-align:middle;margin-right:8px;}
-            .section-title{font-size:12px;font-weight:700;color:#0f172a;text-transform:uppercase;letter-spacing:.5px;vertical-align:middle;}
-            .table-wrap{border-radius:6px;overflow:hidden;border:1px solid #e2e8f0;}
-            table.summary-table{width:100%;border-collapse:collapse;font-size:13px;}
-            table.summary-table thead tr{background-color:#055EA7;}
-            table.summary-table th{background-color:#055EA7;padding:11px 12px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:#ffffff;border-bottom:none;text-align:left;}
-            table.summary-table tr.row-odd td{background-color:#ffffff;}
-            table.summary-table tr.row-even td{background-color:#f8fafc;}
-            table.summary-table td{padding:12px 12px;color:#334155;border-bottom:1px solid #f1f5f9;vertical-align:middle;font-size:13px;}
-            .sn-cell{color:#94a3b8;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .name-cell{font-weight:600;color:#1e293b;}
-            .amount-cell{text-align:right;font-weight:600;color:#0f172a;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .subtotal-row td{background-color:#f8fafc !important;border-top:1px solid #cbd5e1 !important;border-bottom:none !important;padding:11px 12px;font-weight:700;}
-            .subtotal-label{color:#334155;text-transform:uppercase;letter-spacing:.5px;font-size:11.5px;}
-            .subtotal-amount{text-align:right;color:#055EA7;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .grand-total-wrap{margin-top:18px;border-radius:6px;overflow:hidden;border:1px solid #bfdbfe;}
-            .grand-total-row td{background-color:#eff6ff !important;border-top:2px solid #055EA7 !important;border-bottom:none !important;padding:13px 12px;font-weight:700;}
-            .grand-total-label{color:#0f172a;text-transform:uppercase;letter-spacing:.5px;font-size:12.5px;}
-            .grand-total-amount{text-align:right;color:#055EA7;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums;}
-            .bottom-strip{padding:14px 28px;background-color:#ffffff;text-align:center;font-size:11px;color:#64748b;border-top:1px solid #f1f5f9;line-height:1.5;}
-            .bottom-credit{color:#334155;font-weight:700;}
-            .bottom-credit span{color:#055EA7;}
-
-            /* Mobile Responsive Styles */
-            @media only screen and (max-width: 600px) {
-                body { padding: 8px 6px !important; }
-                .email-wrapper { width: 100% !important; max-width: 100% !important; }
-                .card { border-radius: 6px !important; }
-                .header { padding: 18px 16px 14px !important; }
-                .header h1 { font-size: 17px !important; }
-                .logo-img { width: 58px !important; height: auto !important; }
-                .content { padding: 16px 14px !important; }
-                .greeting-box { margin-bottom: 18px !important; }
-                .greeting-td { padding: 12px 14px !important; }
-                table.summary-table th, table.summary-table td { padding: 10px 8px !important; font-size: 11.5px !important; }
-                .grand-total-row td { padding: 11px 8px !important; }
-                .grand-total-label { font-size: 11.5px !important; }
-                .grand-total-amount { font-size: 12.5px !important; }
-                .bottom-strip { padding: 12px 14px !important; }
+            @media only screen and (max-width:600px){
+                .outer-pad{padding:8px 6px !important;}
+                .card-table{width:100% !important;max-width:100% !important;}
+                .header-cell{padding:18px 16px 14px 16px !important;}
+                .header-title{font-size:17px !important;}
+                .logo-img{width:58px !important;height:auto !important;}
+                .content-cell{padding:16px 14px !important;}
+                .greeting-cell{padding:12px 14px !important;}
+                .sum-th,.sum-td,.total-label,.total-amount{padding:10px 8px !important;font-size:11.5px !important;}
+                .total-amount{font-size:12.5px !important;}
+                .footer-cell{padding:12px 14px !important;}
             }
         </style>"""
 
@@ -2010,99 +1969,108 @@ def compose_html_body(brand_data, month_year, excel_paths, rules=None):
 
     rows_html = ""
     for idx, (brand, val) in enumerate(brand_data.items(), start=1):
-        display_brand = brand_display_names.get(brand, brand)
-        row_class = "row-even" if idx % 2 == 0 else "row-odd"
+        display_brand = html.escape(str(brand_display_names.get(brand, brand)))
+        row_bg = "#f8fafc" if idx % 2 == 0 else "#ffffff"
         rows_html += f"""
-                    <tr class="{row_class}">
-                        <td class="sn-cell">{idx:02d}</td>
-                        <td class="name-cell">{display_brand}</td>
-                        <td class="amount-cell">{val:,.2f}</td>
+                    <tr bgcolor="{row_bg}" style="background-color:{row_bg};">
+                        <td class="sum-td" width="10%" bgcolor="{row_bg}" align="left" valign="middle" style="background-color:{row_bg}; padding:12px 12px; border-bottom:1px solid #f1f5f9; font-family:{font_stack}; font-size:13px; color:#94a3b8; white-space:nowrap; vertical-align:middle;">{idx:02d}</td>
+                        <td class="sum-td" width="52%" bgcolor="{row_bg}" align="left" valign="middle" style="background-color:{row_bg}; padding:12px 12px; border-bottom:1px solid #f1f5f9; font-family:{font_stack}; font-size:13px; font-weight:600; color:#1e293b; vertical-align:middle;">{display_brand}</td>
+                        <td class="sum-td" width="38%" bgcolor="{row_bg}" align="right" valign="middle" style="background-color:{row_bg}; padding:12px 12px; border-bottom:1px solid #f1f5f9; font-family:{font_stack}; font-size:13px; font-weight:600; color:#0f172a; text-align:right; white-space:nowrap; vertical-align:middle;">{val:,.2f}</td>
                     </tr>"""
 
     logo_td_html = ""
     if has_logo:
         logo_td_html = f"""
-                <td style="vertical-align: middle; text-align: right; width: {logo_width + 8}px;">
-                    <img src="cid:logo_img" alt="DSL Logo" class="logo-img" width="{logo_width}" style="display:block; max-width:100%; height:auto; margin:0 auto; border-radius:8px;">
-                </td>"""
+                                <td width="{logo_width + 12}" align="right" valign="middle" style="width:{logo_width + 12}px; vertical-align:middle; text-align:right; padding-left:12px;">
+                                    <img src="cid:logo_img" alt="DSL Logo" class="logo-img" width="{logo_width}" border="0" style="display:block; max-width:100%; height:auto; border:1px solid #e2e8f0; border-radius:8px; margin-left:auto;">
+                                </td>"""
 
-    html = f"""<!DOCTYPE html>
+    email_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1.0">
     <meta name="color-scheme" content="light only">
     <meta name="supported-color-schemes" content="light only">
-    <title>DSL BRANDWISE DISCOUNT REPORT &mdash; {month_year}</title>
+    <title>DSL BRANDWISE DISCOUNT REPORT &mdash; {safe_month_year}</title>
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     {CSS}
 </head>
-<body style="margin: 0; padding: 16px 12px; background-color: #f1f5f9; color: #334155;">
+<body bgcolor="#f1f5f9" style="margin:0; padding:0; background-color:#f1f5f9; color:#334155; font-family:{font_stack};">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f1f5f9" style="width:100%; border-collapse:collapse; background-color:#f1f5f9;">
+    <tr>
+        <td class="outer-pad" align="center" valign="top" bgcolor="#f1f5f9" style="padding:20px 12px; background-color:#f1f5f9;">
 <!--[if mso | IE]>
-<table align="center" border="0" cellpadding="0" cellspacing="0" width="760" style="width:760px;">
+<table role="presentation" align="center" border="0" cellpadding="0" cellspacing="0" width="700" style="width:700px;">
   <tr>
-    <td style="line-height:0px;font-size:0px;mso-line-height-rule:exactly;">
+    <td>
 <![endif]-->
-<div class="email-wrapper" style="max-width: 760px; margin: 0 auto; background-color: #f1f5f9;">
-<div class="card" style="background-color: #ffffff;">
-    <div class="header">
-        <table width="100%" cellpadding="0" cellspacing="0" border="0">
-            <tr>
-                <td style="vertical-align: middle; padding-right: 12px;">
-                    <div class="header-eyebrow">Auto Parts Division</div>
-                    <h1>DSL BRANDWISE DISCOUNT REPORT</h1>
-                    <span class="badge-date">
-                        &#128197; {month_year}
-                    </span>
-                </td>{logo_td_html}
-            </tr>
-        </table>
-    </div>
-    <div class="accent-bar">&nbsp;</div>
-    <div class="content">
-        <table class="greeting-box" width="100%" cellpadding="0" cellspacing="0" border="0">
-            <tr>
-                <td class="greeting-td">
-                    <div class="greeting-text-name">Dear Team,</div>
-                    <div class="greeting-text-msg">Please find below the brand-wise summary for <strong>{month_year}</strong>. {attachment_note}</div>
-                </td>
-            </tr>
-        </table>
+            <table role="presentation" class="card-table" width="100%" cellpadding="0" cellspacing="0" border="0" align="center" bgcolor="#ffffff" style="width:100%; max-width:700px; margin:0 auto; border-collapse:separate; border-spacing:0; background-color:#ffffff; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden;">
+                <tr>
+                    <td class="header-cell" bgcolor="#ffffff" align="left" valign="top" style="background-color:#ffffff; padding:22px 26px 18px 26px; font-family:{font_stack};">
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse;">
+                            <tr>
+                                <td align="left" valign="middle" style="vertical-align:middle; text-align:left; font-family:{font_stack};">
+                                    <p style="margin:0 0 6px 0; font-family:{font_stack}; font-size:11px; font-weight:700; letter-spacing:1px; text-transform:uppercase; color:#055EA7; line-height:1.3;">Auto Parts Division</p>
+                                    <h1 class="header-title" style="margin:0 0 10px 0; font-family:{font_stack}; font-size:21px; font-weight:700; color:#0f172a; letter-spacing:-0.3px; line-height:1.25;">DSL BRANDWISE DISCOUNT REPORT</h1>
+                                    <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate; border-spacing:0;">
+                                        <tr>
+                                            <td bgcolor="#f8fafc" align="left" valign="middle" style="background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:4px; padding:4px 11px; font-family:{font_stack}; font-size:12px; font-weight:600; color:#334155; white-space:nowrap;">&#128197;&nbsp;{safe_month_year}</td>
+                                        </tr>
+                                    </table>
+                                </td>{logo_td_html}
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td class="content-cell" bgcolor="#ffffff" align="left" valign="top" style="background-color:#ffffff; border-top:3px solid #055EA7; padding:22px 26px; font-family:{font_stack};">
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f8fafc" style="width:100%; border-collapse:collapse; background-color:#f8fafc; border:1px solid #e2e8f0; border-left:4px solid #055EA7; margin:0 0 20px 0;">
+                            <tr>
+                                <td class="greeting-cell" bgcolor="#f8fafc" align="left" valign="top" style="background-color:#f8fafc; padding:14px 16px; text-align:left; vertical-align:top; font-family:{font_stack};">
+                                    <p style="margin:0 0 4px 0; font-family:{font_stack}; font-size:14px; font-weight:600; color:#0f172a; line-height:1.4;">Dear Team,</p>
+                                    <p style="margin:0; font-family:{font_stack}; font-size:13px; color:#475569; line-height:1.5;">Please find below the brand-wise summary for <strong style="color:#0f172a;">{safe_month_year}</strong>. {safe_attachment_note}</p>
+                                </td>
+                            </tr>
+                        </table>
 
-        <p class="section-label"><span class="section-dot"></span><span class="section-title">BRANDWISE SUMMARY</span></p>
+                        <p style="margin:0 0 12px 0; font-family:{font_stack}; font-size:12px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px; line-height:1.4;"><span style="color:#055EA7; font-size:12px;">&#9679;</span>&nbsp;&nbsp;BRANDWISE SUMMARY</p>
 
-        <div class="table-wrap">
-            <table class="summary-table" width="100%" cellpadding="0" cellspacing="0" border="0">
-                <thead>
-                    <tr>
-                        <th width="9%" style="width:9%;">#</th>
-                        <th width="51%" style="width:51%;">Brand</th>
-                        <th width="40%" style="width:40%; text-align:right;">Discount Value</th>
-                    </tr>
-                </thead>
-                <tbody>{rows_html}
-                    <tr class="grand-total-row">
-                        <td colspan="2" class="grand-total-label">GRAND TOTAL</td>
-                        <td class="grand-total-amount">{grand_total:,.2f}</td>
-                    </tr>
-                </tbody>
+                        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse; border:1px solid #e2e8f0; background-color:#ffffff;">
+                            <thead>
+                                <tr bgcolor="#055EA7" style="background-color:#055EA7;">
+                                    <th class="sum-th" width="10%" bgcolor="#055EA7" align="left" valign="middle" style="background-color:#055EA7; padding:11px 12px; font-family:{font_stack}; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#ffffff; border-bottom:none; text-align:left;">#</th>
+                                    <th class="sum-th" width="52%" bgcolor="#055EA7" align="left" valign="middle" style="background-color:#055EA7; padding:11px 12px; font-family:{font_stack}; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#ffffff; border-bottom:none; text-align:left;">Brand</th>
+                                    <th class="sum-th" width="38%" bgcolor="#055EA7" align="right" valign="middle" style="background-color:#055EA7; padding:11px 12px; font-family:{font_stack}; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#ffffff; border-bottom:none; text-align:right; white-space:nowrap;">Discount Value</th>
+                                </tr>
+                            </thead>
+                            <tbody>{rows_html}
+                                <tr bgcolor="#eff6ff" style="background-color:#eff6ff;">
+                                    <td class="total-label" colspan="2" bgcolor="#eff6ff" align="left" valign="middle" style="background-color:#eff6ff; border-top:2px solid #055EA7; padding:13px 12px; font-family:{font_stack}; font-size:12.5px; font-weight:700; color:#0f172a; text-transform:uppercase; letter-spacing:0.5px; text-align:left; vertical-align:middle;">GRAND TOTAL</td>
+                                    <td class="total-amount" bgcolor="#eff6ff" align="right" valign="middle" style="background-color:#eff6ff; border-top:2px solid #055EA7; padding:13px 12px; font-family:{font_stack}; font-size:14px; font-weight:700; color:#055EA7; text-align:right; white-space:nowrap; vertical-align:middle;">{grand_total:,.2f}</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </td>
+                </tr>
+                <tr>
+                    <td class="footer-cell" bgcolor="#f8fafc" align="center" valign="middle" style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:14px 26px; text-align:center; font-family:{font_stack}; font-size:11px; color:#64748b; line-height:1.6;">
+                        This is an automated email. Please do not reply directly to this message.<br>
+                        <span style="color:#334155; font-weight:700;">Developed by <span style="color:#055EA7;">ASHEN</span></span>
+                    </td>
+                </tr>
             </table>
-        </div>
-    </div>
-    <div class="bottom-strip">
-        <div>This is an automated email. Please do not reply directly to this message.</div>
-        <div style="margin-top:4px;"><span class="bottom-credit">Developed by <span>ASHEN</span></span></div>
-    </div>
-</div>
-</div>
 <!--[if mso | IE]>
     </td>
   </tr>
 </table>
 <![endif]-->
+        </td>
+    </tr>
+</table>
 </body>
 </html>"""
-    return html
+    return email_html
 
 
 def _split_unique_emails(*raw_values, exclude=None):
