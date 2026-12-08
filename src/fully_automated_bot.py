@@ -2389,6 +2389,11 @@ def main():
             if EMAIL_METHOD.lower() == "smtp":
                 required_vars.extend(["SMTP_USER", "SMTP_PASSWORD"])
         _require_env_vars(*required_vars)
+        if not download_only and not (
+            (os.environ.get("SAP_MASTER_SHEET_ID") or "").strip()
+            or (os.environ.get("SAP_MASTER_SHEET_URL") or "").strip()
+        ):
+            raise ValueError("Missing required environment variable: SAP_MASTER_SHEET_ID (or SAP_MASTER_SHEET_URL)")
 
         # Step 1: Headless Downloader
         current_stage = "MIS Portal Download"

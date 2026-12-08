@@ -39,7 +39,6 @@ from openpyxl.utils.indexed_list import IndexedList
 # Google Sheets API config & fixed SAP Business One constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_GOOGLE_SPREADSHEET_ID = "19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc"
 SHEETS_READONLY_SCOPE = ("https://www.googleapis.com/auth/spreadsheets.readonly",)
 MASTER_TABS: tuple[str, ...] = (
     "SPO_CODES",
@@ -354,25 +353,50 @@ def _search_dirs(*preferred: Path) -> list[Path]:
 
 
 def _load_env_file() -> None:
-    """Load optional .env values if python-dotenv is available."""
+    """Load optional .env values without overwriting existing environment variables."""
+    env_paths = [
+        env_dir / ".env"
+        for env_dir in _search_dirs(Path.cwd(), PROJECT_ROOT, PROJECT_ROOT / "config", SCRIPT_DIR / "config", SCRIPT_DIR)
+        if (env_dir / ".env").is_file()
+    ]
+    if not env_paths:
+        return
     try:
         from dotenv import load_dotenv
     except ImportError:
-        return
-    for env_dir in _search_dirs(Path.cwd(), PROJECT_ROOT, PROJECT_ROOT / "config", SCRIPT_DIR / "config", SCRIPT_DIR):
-        env_path = env_dir / ".env"
-        if env_path.is_file():
+        load_dotenv = None
+
+    if load_dotenv is not None:
+        for env_path in env_paths:
             load_dotenv(env_path, override=False)
+        return
+
+    for env_path in env_paths:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
 
 
 def extract_spreadsheet_id(raw: str | None = None) -> str:
-    """Resolve spreadsheet ID from --sheet-id arg, SAP_MASTER_SHEET_ID/URL env, or default ID."""
+    """Resolve spreadsheet ID from --sheet-id arg or SAP_MASTER_SHEET_ID/URL env."""
+    _load_env_file()
     candidate = (
         raw
         or os.environ.get("SAP_MASTER_SHEET_ID")
         or os.environ.get("SAP_MASTER_SHEET_URL")
-        or DEFAULT_GOOGLE_SPREADSHEET_ID
+        or ""
     ).strip()
+    if not candidate:
+        raise ValueError(
+            "Missing Google Spreadsheet ID. Set SAP_MASTER_SHEET_ID (or SAP_MASTER_SHEET_URL) "
+            "in .env / environment variables, or pass --sheet-id."
+        )
     match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", candidate)
     return match.group(1) if match else candidate
 
@@ -2222,7 +2246,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--sheet-id", "-s",
-        help=f"Google Spreadsheet ID or URL (default: env SAP_MASTER_SHEET_ID or {DEFAULT_GOOGLE_SPREADSHEET_ID})",
+        help="Google Spreadsheet ID or URL (default: env SAP_MASTER_SHEET_ID or SAP_MASTER_SHEET_URL)",
     )
     parser.add_argument(
         "--test-sheets",

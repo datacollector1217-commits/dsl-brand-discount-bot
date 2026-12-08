@@ -8,7 +8,7 @@ This document presents a step-by-step walkthrough of the **DSL Brand Discount Re
 *   **Prepared by**: Auto Parts Department Coordinator
 *   **Delivered to**: Credit Department
 *   **Department**: `DSL - Auto Parts` (`value="Spares"`, tag `"DSL"`)
-*   **Master Sheet**: `DSL SAP B1 MASTER DATA` (`19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`)
+*   **Master Sheet**: `DSL SAP B1 MASTER DATA` (configured via `SAP_MASTER_SHEET_ID`)
 *   **Active Brand Groups (Live from `BRAND_MASTER`)**: `GABRIEL`, `GOGO`, `KLN FILTERS` *(excludes `KLN`)*, `LEYPARTS` *(tiered `BRAND_TIERS`: `25,000 -> 10%`, `200,000 -> 15%` net of `5%/10%`)*, `LUK`, `LUMAX`, `MERITOR` (`MERITOR` + `MERITOR CLUTCH`), `RDH`
 
 ---
@@ -60,7 +60,7 @@ prefs = {"download.default_directory": ABS_DOWNLOAD_DIR, "download.prompt_for_do
 chrome_options.add_experimental_option("prefs", prefs)
 
 driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=chrome_options)
-driver.get("https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login")
+driver.get(LOGIN_URL)
 ```
 
 **Screenshot**:
@@ -105,7 +105,7 @@ driver.execute_script(f"apex.item('P179_ENDATE').setValue('{END_DATE}');")
 
 ### Step 6: Loading Live Google Sheets Master Data & Strict No-Fallback Check
 *   **User Action**: None (Automated).
-*   **System Action**: Fetches `SPO_CODES`, `BRAND_MASTER` (including `Discount %`, `Min Sales Threshold`, and per-brand `Warehouse Code` `S03`/`S04`), `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS` (`CASH_DISCOUNT_RATES = NONE`), and `SAP_SETTINGS` from Google Sheet `19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`.
+*   **System Action**: Fetches `SPO_CODES`, `BRAND_MASTER` (including `Discount %`, `Min Sales Threshold`, and per-brand `Warehouse Code` `S03`/`S04`), `EXCLUDED_CUSTOMERS`, `EXCLUDED_SPO`, `SETTINGS` (`CASH_DISCOUNT_RATES = NONE`), and `SAP_SETTINGS` from the configured Google Sheet (`SAP_MASTER_SHEET_ID`).
 *   **Hard Abort Rule**: Immediately raises `ValueError` and stops the run if `WAREHOUSE_CODE` or `COSTING_CODE_5` is set in `SAP_SETTINGS`, if any target brand lacks `Warehouse Code`, `Discount %`, or `Min Sales Threshold` in `BRAND_MASTER`, or if `EXCLUDED_CUSTOMERS`/`EXCLUDED_SPO` tabs are missing.
 
 ---

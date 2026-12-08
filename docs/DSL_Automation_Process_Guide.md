@@ -47,7 +47,7 @@ pip install -r requirements.txt
 *(Includes `pandas`, `openpyxl`, `matplotlib`, `selenium`, `webdriver-manager`, `google-auth`, and `requests`.)*
 
 ### 3. Google Sheets Master Data Access (`DSL SAP B1 MASTER DATA`)
-*   **Master Spreadsheet:** `DSL SAP B1 MASTER DATA` (`19YCzbhqUQ1mUV0nXEq4H6sYHPFaUYDWs0ZpRJgw2PEc`, owned by `reportsautoparts@gmail.com`), containing 6 live configuration tabs:
+*   **Master Spreadsheet:** `DSL SAP B1 MASTER DATA` (configured via `SAP_MASTER_SHEET_ID`), containing 6 live configuration tabs:
     *   **`SPO_CODES`**: 166 active DSL Sales Employees (`A01`–`A133`, `B11`–`B43`, `BS1`–`BS9`, `EV1`–`EVW`, `T01`–`T51`, `S0G`, `S0T`, `S0B`, `S01`, `SBS`, `SOI` mapped to SAP `SlpCode` `601`–`836`).
     *   **`BRAND_MASTER`**: 161 active DSL brands defining `ItemCode` (`DSAS20xxx` / `DSES20xxx` / `DSTS20xxx`), `Brand Costing Code` (`B001`–`B338`), Column B (`Report Aliases` — optional report name / multi-brand grouping key such as `LUK` or `MERITOR`), Column G (`Discount %` — flat percentage or `TIERED`), Column H (`Min Sales Threshold`), and Column I (per-brand destination **`Warehouse Code`**: `S03` or `S04`). Any active brand with `Discount %` and `Min Sales Threshold` populated automatically runs with **zero Python edits**.
     *   **`BRAND_TIERS`**: Optional master sheet defining tiered net-sales brackets (`Min Net Sales`, `Target Discount %`) and per-brand invoice-discount netting (`Net Existing Disc = Y/N`, `Allowed Invoice Disc %`) for brands configured with `Discount % = TIERED` in `BRAND_MASTER` (currently `LEYPARTS`: `25,000+` -> `10%`, `200,000+` -> `15%`, net of `5%`/`10%` invoice discounts).
@@ -55,7 +55,7 @@ pip install -r requirements.txt
     *   **`EXCLUDED_SPO`**: Excluded Sales Employees (currently `A103` — *Danushaka Saman Kumara -A103*) with `Active = Y/N` and a live **`Reason`** column (`Excluded SPO`).
     *   **`SETTINGS`**: Global calculation controls (`CASH_DISCOUNT_RATES = NONE` so no global 5%/7.5% cash discount gross-up is applied on flat DSL brands).
     *   **`SAP_SETTINGS`**: Global SAP B1 DTW parameters (`VAT_PERCENT = 18%`, `DOC_TYPE = dDocument_Items`, `COMMENTS = CREDIT NOTE - ADDITIONAL DISCOUNTS`, `SAP_SERIES = 113`, `TAX_CODE = VAT18`, `COSTING_CODE_3 = D03`, `NUM_AT_CARD_TAG = ADD BRAND WISE`). **`WAREHOUSE_CODE` and `COSTING_CODE_5` rows are intentionally absent** under the strict no-fallback policy.
-*   **Service Account Authentication:** Shared with **`dsl-bot@dsl-brand-discounts-automation.iam.gserviceaccount.com`**.
+*   **Service Account Authentication:** Shared with the configured Google Cloud service account.
     *   **Local runs:** Uses `config/service_account.json`.
     *   **GitHub Actions:** Uses the `GOOGLE_SERVICE_ACCOUNT_JSON` repository secret.
 
@@ -115,7 +115,7 @@ When `run_all.bat` is executed, [src/fully_automated_bot.py](../src/fully_automa
 
 ### Stage 1: Web Data Extraction (Selenium Downloader)
 1. Launches a headless Chrome browser instance (pass `--headful` to observe Chrome visibly).
-2. Logs into the DSL MIS Portal (`https://oreport.dslreports.lk:8443/ords/r/mis/dsl-mis/login`).
+2. Logs into the DSL MIS Portal (URL configured via `LOGIN_URL`).
 3. Dynamically calculates the **previous month's date range** (e.g., running in November selects `01/10/26` to `31/10/26`; optional `--month` / `--year` CLI overrides are supported).
 4. Navigates to the **Invoice Wise Sales Details** report, selects department **`DSL - Auto Parts`** (`value="Spares"`, tag `"DSL"`), filters by date, and downloads the raw sales spreadsheet as `DSL_Sales_Raw.xlsx`.
 5. Navigates to the **Credit Notes Detail Report - Dealer-Wise**, applies the same department and date filters, and downloads the raw credit notes spreadsheet as `DSL_Credit_Notes_Raw.xlsx`.
