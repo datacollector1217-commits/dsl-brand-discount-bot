@@ -6,7 +6,7 @@
 
 ---
 
-## Part 1 — Automated Monthly Workflow & Impact
+## Part 1 — Automated Monthly Workflow
 
 ```mermaid
 flowchart TD
@@ -19,15 +19,6 @@ flowchart TD
     F --> G["7. Email Delivery (EMAIL_TO & EMAIL_CC · Arrives ~7:54 AM IST)"]
     G --> H["8. Cloud Report Archive & Telegram Notification"]
 ```
-
-### Before vs. After Automation
-
-| Process Area | Previous Manual Process | Automated Pipeline |
-| :--- | :--- | :--- |
-| **Monthly Preparation Time** | 30–60+ minutes of manual filtering, pivots & checks | **~3.5 to 4 minutes** fully unattended (`7:50 → 7:54 AM IST`) |
-| **Rule & Rate Maintenance** | Spreadsheet formulas updated manually per brand file | Maintained centrally in **Google Sheets** (zero code edits needed) |
-| **Error & Omission Risk** | Manual VLOOKUPs could miss returns or exclusions | Automated matching + built-in safety stops if any rule is missing |
-| **SAP B1 Credit Memos** | Prepared separately after Excel discount sheets | `Sheet`, `H` & `D` upload tabs embedded automatically per brand |
 
 ### Email Distribution (`EMAIL_TO` & `EMAIL_CC`)
 
