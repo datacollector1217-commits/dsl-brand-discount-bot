@@ -37,12 +37,6 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_CC: ${{ secrets.EMAIL_CC }}
-          # Legacy fallback (used only when EMAIL_TO / EMAIL_CC are unset)
-          COORDINATOR_EMAIL: ${{ secrets.COORDINATOR_EMAIL }}
-          SALES_MANAGER_EMAIL: ${{ secrets.SALES_MANAGER_EMAIL }}
-          FINANCE_DIRECTOR_EMAIL: ${{ secrets.FINANCE_DIRECTOR_EMAIL }}
-          FINANCE_MANAGER_EMAIL: ${{ secrets.FINANCE_MANAGER_EMAIL }}
-          CREDIT_CONTROL_EMAIL: ${{ secrets.CREDIT_CONTROL_EMAIL }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SAP_MASTER_SHEET_ID: ${{ secrets.SAP_MASTER_SHEET_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

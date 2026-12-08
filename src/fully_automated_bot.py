@@ -73,12 +73,6 @@ DSL_PASS = os.environ.get("DSL_PASS")
 # --- EMAIL CONFIGURATIONS ---
 EMAIL_TO = os.environ.get("EMAIL_TO")
 EMAIL_CC = os.environ.get("EMAIL_CC")
-# Legacy role-based fallbacks (used only if EMAIL_TO and EMAIL_CC are unset)
-COORDINATOR_EMAIL = os.environ.get("COORDINATOR_EMAIL")
-SALES_MANAGER_EMAIL = os.environ.get("SALES_MANAGER_EMAIL")
-FINANCE_DIRECTOR_EMAIL = os.environ.get("FINANCE_DIRECTOR_EMAIL")
-FINANCE_MANAGER_EMAIL = os.environ.get("FINANCE_MANAGER_EMAIL")
-CREDIT_CONTROL_EMAIL = os.environ.get("CREDIT_CONTROL_EMAIL")
 EMAIL_METHOD = os.environ.get("EMAIL_METHOD", "smtp")
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 try:
@@ -2129,34 +2123,16 @@ def _split_unique_emails(*raw_values, exclude=None):
 
 
 def _get_email_recipients():
-    """Return (to_recipients, cc_recipients) lists preserving order and uniqueness.
-
-    Uses EMAIL_TO / EMAIL_CC when either is configured; otherwise falls back to the
-    legacy role-specific variables so existing setups keep working seamlessly.
-    """
-    primary_to = os.environ.get("EMAIL_TO")
-    primary_cc = os.environ.get("EMAIL_CC")
-    if (primary_to and primary_to.strip()) or (primary_cc and primary_cc.strip()):
-        to_recipients = _split_unique_emails(primary_to)
-        cc_recipients = _split_unique_emails(primary_cc, exclude=to_recipients)
-    else:
-        to_recipients = _split_unique_emails(
-            os.environ.get("SALES_MANAGER_EMAIL"),
-            os.environ.get("FINANCE_MANAGER_EMAIL"),
-            os.environ.get("FINANCE_DIRECTOR_EMAIL"),
-        )
-        cc_recipients = _split_unique_emails(
-            os.environ.get("COORDINATOR_EMAIL"),
-            os.environ.get("CREDIT_CONTROL_EMAIL"),
-            exclude=to_recipients,
-        )
+    """Return (to_recipients, cc_recipients) lists from EMAIL_TO and EMAIL_CC."""
+    to_recipients = _split_unique_emails(os.environ.get("EMAIL_TO"))
+    cc_recipients = _split_unique_emails(os.environ.get("EMAIL_CC"), exclude=to_recipients)
     if not to_recipients and cc_recipients:
         to_recipients, cc_recipients = cc_recipients, []
     return to_recipients, cc_recipients
 
 
 def _require_email_recipients():
-    """Ensure at least one recipient is configured via EMAIL_TO/EMAIL_CC or legacy vars."""
+    """Ensure at least one recipient is configured via EMAIL_TO / EMAIL_CC."""
     to_recipients, cc_recipients = _get_email_recipients()
     if not (to_recipients or cc_recipients):
         raise ValueError(
