@@ -75,7 +75,7 @@ flowchart TD
 
 ---
 
-## Part 3 — Discount Formulas, Worked Examples & Workbook Tabs
+## Part 3 — Discount Calculation Rules & SAP Business One Flow
 
 ### Core Formulas
 
@@ -85,24 +85,6 @@ flowchart TD
 | **Flat Brand Discount** | `Discount Value = GROSS AMNT * Brand Discount %` | Rate read live from `BRAND_MASTER` |
 | **Tiered Brand (`LEYPARTS`)** | Achieved tier rate − existing `Disc%` (on gross base) | `>= 25,000 -> 10%`, `>= 200,000 -> 15%` (net of 5% / 10%) |
 | **SAP Ex-VAT Unit Price** | `UnitPrice = Discount Value / 1.18` (2 decimals) | Removes 18% VAT cleanly for SAP Credit Memo import |
-
-### Two Simple Worked Examples
-* **Example 1 — Standard 5% Brand with Partial Return (`GABRIEL`):** Invoice **100,000.00** (`0%` disc, customer total `120,000.00 >= 25,000`), matched `DSR` return **20,000.00** → Net base **80,000.00** (red row) × `5%` = **4,000.00** → Cost Center **DSA12345**, SAP Ex-VAT Unit Price (`÷ 1.18`) = **3,389.83**.
-* **Example 2 — Tiered `LEYPARTS` + 5% Existing Invoice Discount:** Invoice **285,000.00** (`5%` disc, total `>= 200,000` → Tier 2 `15%`) → Gross base restored (`285,000 / 95 × 100`) = **300,000.00** × Net Rate (`15% - 5% = 10%`) = **30,000.00** → Cost Center **DSA14010**, SAP Ex-VAT Unit Price (`÷ 1.18`) = **25,423.73**.
-
-### Final Excel Workbook Tabs
-
-| Worksheet Tab | Visibility | Purpose |
-| :--- | :--- | :--- |
-| **`<BRAND>`** (Red Tab) | **Visible** | Management & Finance report with customer subtotals, red partial returns & Grand Total |
-| **`Sheet`** | **Visible** | Verification sheet showing SAP Sales Employee (`SlpCode`), Item Code & Ex-VAT values |
-| **`H`** (`ORIN`) | **Visible** | SAP B1 DTW **Credit Memo Header** (`Series 113`, posting date & reference) |
-| **`D`** (`RIN1`) | **Visible** | SAP B1 DTW **Credit Memo Lines** (Item, Warehouse `S03`/`S04`, `VAT18` & Cost Centers) |
-| `DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `NON ARCH`, `FULL GRN` | Hidden | Raw sales slice, working copy, `DSR` returns, excluded records & full returns audit trail |
-
----
-
-## Part 4 — SAP Business One Output & Security Controls
 
 ```mermaid
 flowchart LR
@@ -117,6 +99,20 @@ flowchart LR
 * **Document Type & Series:** Credit Memo Items (`dDocument_Items`) • Series `113` • Month-end posting date
 * **Tax & Reference Tag:** `VAT18` • `NumAtCard` formatted as `"<Docnum> <Rate%> ADD BRAND WISE <MON>"`
 * **Per-Brand Warehouse & 5 Costing Dimensions:** Explicit `S03`/`S04` per brand • `Dim 1:` Brand Code, `Dim 2:` Rep Code, `Dim 3:` `D03`, `Dim 4:` `DSAxxxxx`, `Dim 5:` Warehouse
+
+---
+
+## Part 4 — Final Workbook Tabs & Security Governance
+
+### Final Excel Workbook Tabs
+
+| Worksheet Tab | Visibility | Purpose |
+| :--- | :--- | :--- |
+| **`<BRAND>`** (Red Tab) | **Visible** | Management & Finance report with customer subtotals, red partial returns & Grand Total |
+| **`Sheet`** | **Visible** | Verification sheet showing SAP Sales Employee (`SlpCode`), Item Code & Ex-VAT values |
+| **`H`** (`ORIN`) | **Visible** | SAP B1 DTW **Credit Memo Header** (`Series 113`, posting date & reference) |
+| **`D`** (`RIN1`) | **Visible** | SAP B1 DTW **Credit Memo Lines** (Item, Warehouse `S03`/`S04`, `VAT18` & Cost Centers) |
+| `DSL Sales Details - Spares`, `COPY`, `CN`, `<BRAND> SALE`, `NON ARCH`, `FULL GRN` | Hidden | Raw sales slice, working copy, `DSR` returns, excluded records & full returns audit trail |
 
 ### Security, Governance & Safety Pillars
 1. **Encrypted Credentials Only:** All 11 logins, Sheet IDs, SMTP credentials, and email lists live in encrypted GitHub Secrets (zero hardcoded values).
